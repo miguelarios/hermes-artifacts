@@ -1,0 +1,63 @@
+# Three containers: the app and content origins (visitors), and the publishing service
+# (agents only). Copy .env.example to .env first. See README.md for what to put in front.
+x-hardening: &hardening
+  restart: unless-stopped
+  user: "${RUN_AS:-1000:1000}"
+  read_only: true
+  tmpfs: ["/tmp:size=256m"]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging: { driver: json-file, options: { max-size: "10m", max-file: "5" } }
+
+services:
+  app:
+    <<: *hardening
+    image: ghcr.io/miguelarios/hermes-artifacts-web:${TAG:-latest}
+    container_name: artifacts-app
+    environment: { ROLE: app, APP_ORIGIN: , CONTENT_ORIGIN: , OWNER_LOGIN: , INTERNAL_CIDRS: }
+    ports: ["${APP_LISTEN:-127.0.0.1:8090}:8080"]
+    volumes:
+      - ${DATA:-./data}/store:/srv/store:ro
+      - ${DATA:-./data}/flags:/srv/flags
+      - ${DATA:-./data}/secret:/etc/hermes:ro
+      - ${BRAND:-./brand}:/brand:ro
+    networks: [app]
+
+  content:
+    <<: *hardening
+    image: ghcr.io/miguelarios/hermes-artifacts-web:${TAG:-latest}
+    container_name: artifacts-content
+    environment: { ROLE: content, APP_ORIGIN: , CONTENT_ORIGIN: }
+    ports: ["${CONTENT_LISTEN:-127.0.0.1:8091}:8080"]
+    volumes:
+      - ${DATA:-./data}/store:/srv/store:ro
+      - ${DATA:-./data}/flags:/srv/flags:ro
+      - ${DATA:-./data}/secret:/etc/hermes:ro
+      - ${BRAND:-./brand}:/brand:ro
+    networks: [content]
+
+  # Never route a public hostname or port here.
+  api:
+    <<: *hardening
+    image: ghcr.io/miguelarios/hermes-artifacts-api:${TAG:-latest}
+    container_name: artifacts-api
+    environment:
+      APP_ORIGIN:
+      CONTENT_ORIGIN:
+      OWNER_LOGIN:
+      INTERNAL_CIDRS:
+      API_HOSTS: ${API_HOSTS:-}
+      PRINT_ORIGIN: http://content:8080
+      BRAND_DIR: /brand
+      TZ: ${TZ:-UTC}
+    ports: ["${API_LISTEN:-127.0.0.1:8092}:8000"]
+    volumes:
+      - ${DATA:-./data}:/data
+      - ${BRAND:-./brand}:/brand:ro
+    networks: [content]
+    mem_limit: ${API_MEMORY:-3g}
+    pids_limit: 512
+
+networks:
+  app:
+  content:

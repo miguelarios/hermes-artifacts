@@ -25,6 +25,11 @@ class Settings:
     internal_cidrs: tuple[IPNetwork, ...]
     data_dir: Path
     brand_dir: Path | None
+    print_origin: str | None = None  # where the PDF browser reaches the content server
+    pdf_browser: str = "chrome-headless-shell"
+    pdf_browser_sandbox: bool = True
+    api_hosts: tuple[str, ...] = ()  # Host headers the API answers to
+    max_upload: int = 512 * 1024 * 1024
 
     @property
     def store(self) -> Path:
@@ -33,6 +38,11 @@ class Settings:
     @property
     def flags(self) -> Path:
         return self.data_dir / "flags"
+
+    @property
+    def agents(self) -> Path:
+        """Token hashes. Not in secret/, which the web containers can read."""
+        return self.data_dir / "agents" / "agents.json"
 
     @property
     def token_key(self) -> Path:
@@ -85,6 +95,7 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
     if not data.is_absolute():
         raise ConfigError("DATA_DIR must be an absolute path")
     brand = env.get("BRAND_DIR", "").strip()
+    printer = env.get("PRINT_ORIGIN", "").strip()
     return Settings(
         app_origin=app,
         content_origin=content,
@@ -92,4 +103,8 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         internal_cidrs=cidrs,
         data_dir=data,
         brand_dir=Path(brand) if brand else None,
+        print_origin=_origin("PRINT_ORIGIN", printer) if printer else None,
+        pdf_browser=env.get("PDF_BROWSER", "").strip() or "chrome-headless-shell",
+        pdf_browser_sandbox=env.get("PDF_BROWSER_SANDBOX", "").strip() != "off",
+        api_hosts=tuple(h.strip().lower() for h in env.get("API_HOSTS", "").split(",") if h.strip()),
     )

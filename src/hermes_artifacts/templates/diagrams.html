@@ -1,0 +1,7 @@
+<script src="/__hermes/pele.js"></script><script>
+for(const pre of document.querySelectorAll('pre.mermaid')){const src=pre.textContent;const d=document.createElement('div');
+ d.className='diagram panel';pre.replaceWith(d);
+ try{pele.mount(d,src,{zoom:'auto',onError:e=>fail(d,src,e)})}catch(e){fail(d,src,e)}}
+function fail(d,src,e){d.className='diagram-err panel';d.style.padding='14px';d.innerHTML='';const m=document.createElement('p');m.className='msg';
+ m.textContent='Diagram error: '+((e&&e.message)||e);const p=document.createElement('pre');p.textContent=src;d.append(m,p)}
+</script>

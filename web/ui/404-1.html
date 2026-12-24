@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#0b0d12">
+<title>Not found · Hermes</title>
+<link rel="icon" type="image/png" href="/__hermes/apple-touch-icon.png">
+<link rel="apple-touch-icon" href="/__hermes/apple-touch-icon.png">
+<style>
+:root{--bg:#0b0d12;--fg:#eef0f4;--mut:#8b93a3;--line:#ffffff14;--acc:#c9b8ff}
+@media (prefers-color-scheme: light){:root{--bg:#f6f6f8;--fg:#14161b;--mut:#5b6170;--line:#00000012;--acc:#5b3fd1}}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);font:16px/1.55 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",Inter,Roboto,sans-serif;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 24px;overflow:hidden}
+body::before{content:"";position:fixed;inset:-20%;z-index:-1;pointer-events:none;
+  background:radial-gradient(40% 35% at 50% 38%,color-mix(in srgb,var(--acc) 14%,transparent),transparent 70%)}
+main{max-width:440px;text-align:center;animation:in .5s ease-out both}
+@keyframes in{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+.mark{position:relative;width:132px;height:132px;margin:0 auto 22px}
+.mark img{width:100%;height:100%;object-fit:contain;filter:drop-shadow(0 12px 30px #0006)}
+@media (prefers-color-scheme: light){.mark img{filter:invert(1) drop-shadow(0 10px 24px #0002)}}
+.badge{position:absolute;right:2px;bottom:6px;width:38px;height:38px;border-radius:50%;display:grid;place-items:center;
+  background:var(--bg);border:1px solid var(--line);box-shadow:0 4px 14px #0004}
+.badge svg{width:18px;height:18px;stroke:var(--acc)}
+.word{font-weight:700;letter-spacing:.32em;text-transform:uppercase;font-size:12px;color:var(--mut);margin-bottom:26px}
+.kick{display:inline-block;font-size:12px;font-weight:600;letter-spacing:.04em;color:var(--acc);
+  border:1px solid color-mix(in srgb,var(--acc) 40%,transparent);border-radius:99px;padding:3px 11px;margin-bottom:14px}
+h1{font-size:28px;line-height:1.2;margin:0 0 12px;font-weight:650;letter-spacing:-.01em}
+p{margin:0 auto;color:var(--mut);max-width:380px}
+hr{border:0;border-top:1px solid var(--line);margin:30px auto 18px;width:64px}
+.foot{font-size:12.5px;color:var(--mut)}
+.foot a{color:inherit;text-underline-offset:3px}
+</style></head>
+<body><main>
+  <div class="mark"><img src="/__hermes/hermes.png" alt="Hermes"><div class="badge"><svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="6.5"/><path d="m20 20-4.2-4.2"/></svg></div></div>
+  <div class="word">Hermes</div>
+  <div class="kick">Not found</div>
+  <h1>This artifact doesn’t exist</h1>
+  <p>It may have been deleted, or the link is mistyped. <a href="/artifacts/" style="color:var(--acc)">Browse your artifacts</a>.</p>
+  <hr>
+  <div class="foot">Shared with <a href="https://hermes-agent.nousresearch.com" rel="noopener">Hermes Agent</a></div>
+</main></body></html>
