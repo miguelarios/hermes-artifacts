@@ -1,0 +1,2 @@
+pele 1.13.0 (https://github.com/obsidianmd/pele), MIT License.
+Vendored from npm `pele@1.13.0` dist/pele.global.js.
