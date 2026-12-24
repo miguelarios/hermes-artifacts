@@ -1,0 +1,18 @@
+# Runtime data: artifacts, flags, stats and the signing key never belong in git
+/data/
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+
+.DS_Store
