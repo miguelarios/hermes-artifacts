@@ -1,0 +1,56 @@
+name: Images
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ci
+      WEB: ghcr.io/miguelarios/hermes-artifacts-web
+      API: ghcr.io/miguelarios/hermes-artifacts-api
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: docker build -t "$WEB:ci" web
+      - run: docker build -t "$API:ci" .
+      - run: scripts/smoke.sh
+      # Only the images that just passed the smoke test are pushed.
+      - name: Save images
+        if: inputs.version
+        run: docker save "$WEB:ci" "$API:ci" | gzip > images.tgz
+      - uses: actions/upload-artifact@v4
+        if: inputs.version
+        with: { name: images, path: images.tgz, retention-days: 1 }
+
+  push:
+    if: inputs.version
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      WEB: ghcr.io/miguelarios/hermes-artifacts-web
+      API: ghcr.io/miguelarios/hermes-artifacts-api
+      VERSION: ${{ inputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with: { name: images }
+      - run: |
+          docker load < images.tgz
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for image in "$WEB" "$API"; do
+            for tag in "$VERSION" latest; do docker tag "$image:ci" "$image:$tag"; docker push "$image:$tag"; done
+          done

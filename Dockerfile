@@ -1,0 +1,25 @@
+# The publishing service (MCP and HTTP API) with its render tools. Keep it off the
+# internet: visitors only ever need the web image in web/.
+FROM python:3.13-slim-trixie
+COPY --from=ghcr.io/astral-sh/uv:0.9 /uv /usr/local/bin/uv
+RUN apt-get update -q \
+    && apt-get install -qy --no-install-recommends \
+        pandoc imagemagick ffmpeg poppler-utils ghostscript libheif-plugin-libde265 \
+        chromium-headless-shell fonts-lato fonts-noto-core fonts-noto-color-emoji \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY pyproject.toml uv.lock README.md LICENSE ./
+COPY src ./src
+RUN UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON=/usr/local/bin/python3 \
+    uv sync --locked --no-dev --no-editable --no-cache --compile-bytecode
+RUN useradd --uid 1000 --create-home app && install -d -o app -g app /data
+USER app
+# Chromium's own sandbox needs privileges this container should not have. It only ever
+# prints our viewer pages, whose CSP allows no script but ours, with every other
+# address blocked, and the container itself runs unprivileged.
+ENV PATH=/opt/venv/bin:$PATH HOME=/tmp PYTHONUNBUFFERED=1 DATA_DIR=/data \
+    PDF_BROWSER=chromium-headless-shell PDF_BROWSER_SANDBOX=off
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 \
+    CMD ["python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=4)"]
+CMD ["hermes-artifacts", "serve", "--host", "0.0.0.0"]

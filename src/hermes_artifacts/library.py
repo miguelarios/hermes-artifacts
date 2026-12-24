@@ -411,6 +411,7 @@ class Library:
             r = viewer.run(
                 [
                     self.s.pdf_browser,
+                    *([] if self.s.pdf_browser_sandbox else ["--no-sandbox"]),
                     "--disable-gpu",
                     f"--user-data-dir={profile}",
                     "--no-first-run",
