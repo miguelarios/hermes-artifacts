@@ -7,6 +7,11 @@ RUN apt-get update -q \
         pandoc imagemagick ffmpeg poppler-utils ghostscript libheif-plugin-libde265 \
         chromium-headless-shell fonts-lato fonts-noto-core fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/*
+LABEL org.opencontainers.image.source=https://github.com/miguelarios/hermes-artifacts \
+      org.opencontainers.image.url=https://github.com/miguelarios/hermes-artifacts \
+      org.opencontainers.image.title=hermes-artifacts-api \
+      org.opencontainers.image.description="Publishes artifact pages over MCP and HTTP" \
+      org.opencontainers.image.licenses=MIT
 WORKDIR /app
 COPY pyproject.toml uv.lock README.md LICENSE ./
 COPY src ./src
