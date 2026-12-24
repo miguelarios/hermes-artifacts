@@ -1,0 +1,309 @@
+"""The service over real HTTP, with a real MCP client and the real command line."""
+
+import asyncio
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+import httpx2
+import pytest
+import uvicorn
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+
+from hermes_artifacts import stats
+from hermes_artifacts.service import create_app
+from hermes_artifacts.tokens import Tokens
+
+
+class Service:
+    def __init__(self, library):
+        self.lib = library
+        self.tokens = Tokens(library.s.data_dir / "secret" / "agents.json")
+        self.token = self.tokens.add("tester")
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            self.port = s.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.port}"
+        conf = uvicorn.Config(create_app(library.s), port=self.port, log_level="warning")
+        self.server = uvicorn.Server(conf)
+        self.thread = threading.Thread(target=self.server.run)
+        self.thread.start()
+        while not self.server.started:
+            time.sleep(0.02)
+
+    def http(self, method, path, body=None, token=None, headers=None):
+        h = {"Authorization": f"Bearer {self.token if token is None else token}"} | (headers or {})
+        if isinstance(body, dict):
+            body, h["Content-Type"] = json.dumps(body).encode(), "application/json"
+        req = urllib.request.Request(self.url + path, data=body, method=method, headers=h)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read() or b"null")
+        except urllib.error.HTTPError as e:
+            text = e.read().decode()
+            return e.code, json.loads(text) if text[:1] in ("{", "[") else text
+
+    def upload(self, method, path, files, **fields):
+        r = httpx2.request(
+            method,
+            self.url + path,
+            headers={"Authorization": f"Bearer {self.token}"},
+            data=fields,
+            files=[("files", f) for f in files],
+            timeout=60,
+        )
+        return r.status_code, r.json()
+
+    def mcp(self, *calls):
+        """Run tool calls through a real client; returns their results."""
+
+        async def go():
+            async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {self.token}"}, timeout=60) as c:
+                async with streamable_http_client(self.url + "/mcp", http_client=c) as streams:
+                    async with ClientSession(streams[0], streams[1]) as session:
+                        await session.initialize()
+                        self.tools = {t.name: t for t in (await session.list_tools()).tools}
+                        return [await session.call_tool(n, a) for n, a in calls]
+
+        return asyncio.run(go())
+
+    def tool(self, name, **args):
+        r = self.mcp((name, args))[0]
+        text = "".join(getattr(c, "text", "") for c in r.content)
+        return ("error", text) if r.is_error else json.loads(text)
+
+    def cli(self, *args):
+        env = {"PATH": os.environ["PATH"], "ARTIFACTS_URL": self.url, "ARTIFACTS_TOKEN": self.token}
+        cmd = [sys.executable, "-m", "hermes_artifacts.cli", *map(str, args)]
+        return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=90)
+
+
+@pytest.fixture
+def svc(library):
+    s = Service(library)
+    yield s
+    s.server.should_exit = True
+    s.thread.join(10)
+
+
+# ---------------------------------------------------------------- tokens
+
+
+def test_nothing_works_without_a_known_token(svc):
+    i = svc.tool("publish", title="T", content="x")["id"]
+    for token in ("", "nope", "ha_" + "a" * 43, svc.token + "x", svc.token[:-1]):
+        for method, path in [
+            ("GET", "/api/artifacts"),
+            ("GET", f"/api/artifacts/{i}"),
+            ("DELETE", f"/api/artifacts/{i}"),
+            ("PUT", f"/api/artifacts/{i}/visibility"),
+            ("POST", "/api/artifacts"),
+            ("POST", "/api/stats"),
+            ("POST", "/mcp"),
+            ("GET", "/mcp"),
+            ("GET", "/openapi.json"),
+            ("GET", "/healthz/"),
+            ("GET", "//healthz"),
+        ]:
+            assert svc.http(method, path, b"{}" if method != "GET" else None, token=token)[0] == 401, path
+    assert svc.http("GET", "/healthz", token="")[0] == 200
+    assert svc.lib.get(i) and not svc.lib.is_public(i)
+
+
+def test_a_removed_token_stops_at_once_and_is_never_stored(svc):
+    other = svc.tokens.add("other")
+    assert svc.http("GET", "/api/artifacts", token=other)[0] == 200
+    text = svc.tokens.path.read_text()
+    assert other not in text and svc.token not in text
+    assert svc.tokens.path.stat().st_mode & 0o777 == 0o600
+    svc.tokens.remove("other")
+    assert svc.http("GET", "/api/artifacts", token=other)[0] == 401
+    assert svc.http("GET", "/api/artifacts")[0] == 200
+
+
+def test_other_sites_cannot_reach_mcp_through_a_browser(svc):
+    init = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+    accept = {"Accept": "application/json, text/event-stream"}
+    for h in ({"Host": "evil.example"}, {"Origin": "https://evil.example"}):
+        assert svc.http("POST", "/mcp", init, headers=accept | h)[0] in (403, 421)
+
+
+# ---------------------------------------------------------------- MCP
+
+
+def test_a_real_client_can_do_the_whole_job(svc):
+    a = svc.tool("publish", title="Plan", content="# Plan\n\nfirst", note="n")
+    assert a["public"] is False and a["version"] == 1
+    assert a["url"] == f"https://artifacts.example.com/a/{a['id']}/"
+    b = svc.tool("update", id=a["id"], content="second")
+    assert (b["url"], b["version"], b["title"]) == (a["url"], 2, "Plan")
+    assert svc.tool("get", id=a["id"])["content"] == "second"
+    assert [m["id"] for m in svc.tool("search", query="PLAN")["artifacts"]] == [a["id"]]
+    assert svc.tool("search", query="absent")["artifacts"] == []
+    c = svc.tool("set_visibility", id=a["id"], public=True, expires="7d")
+    assert c["public"] and abs(c["expires"] - time.time() - 7 * 86400) < 10
+    assert svc.tool("set_visibility", id=a["id"], public=False)["public"] is False
+    assert svc.tool("delete", id=a["id"])["deleted"]
+    assert svc.tool("get", id=a["id"])[0] == "error"
+    assert set(svc.tools) == {"publish", "update", "set_visibility", "search", "get", "delete"}
+
+
+def test_publish_has_no_way_to_go_public(svc):
+    svc.mcp(("search", {}))
+    assert "public" not in json.dumps(svc.tools["publish"].input_schema["properties"])
+    assert svc.tools["delete"].annotations.destructive_hint is True
+
+
+@pytest.mark.parametrize(
+    "name,args",
+    [
+        ("publish", {"title": " ", "content": "x"}),
+        ("publish", {"title": "T", "content": "  "}),
+        ("publish", {"title": "T", "content": "x", "kind": "exe"}),
+        ("update", {"id": "../../etc", "content": "x"}),
+        ("get", {"id": "zzzzzzzzzz"}),
+        ("set_visibility", {"id": "zzzzzzzzzz", "public": True}),
+    ],
+)
+def test_bad_calls_are_errors_and_leave_nothing_behind(svc, name, args):
+    kind, text = svc.tool(name, **args)
+    assert kind == "error" and str(svc.lib.s.data_dir) not in text
+    assert svc.lib.reindex() == []
+
+
+@pytest.mark.parametrize("expires", ["yesterday", "2001-01-01", "0h", "99999w", "-1d"])
+def test_a_bad_expiry_never_publishes(svc, expires):
+    i = svc.tool("publish", title="T", content="x")["id"]
+    assert svc.tool("set_visibility", id=i, public=True, expires=expires)[0] == "error"
+    assert not svc.lib.is_public(i)
+
+
+# ---------------------------------------------------------------- retries and races
+
+
+def test_a_retried_publish_is_one_artifact(svc):
+    with ThreadPoolExecutor(4) as pool:
+        got = list(pool.map(lambda _: svc.tool("publish", title="Same", content="same"), range(4)))
+    assert len({m["id"] for m in got}) == 1 and len(svc.lib.reindex()) == 1
+    assert svc.tool("publish", title="Same", content="different")["id"] != got[0]["id"]
+
+
+def test_a_retry_never_returns_something_changed_or_deleted_since(svc):
+    a = svc.tool("publish", title="T", content="x")
+    svc.tool("update", id=a["id"], content="y")
+    b = svc.tool("publish", title="T", content="x")
+    assert b["id"] != a["id"]
+    svc.tool("delete", id=b["id"])
+    assert svc.tool("publish", title="T", content="x")["id"] not in (a["id"], b["id"])
+
+
+def test_going_private_during_updates_sticks(svc):
+    i = svc.tool("publish", title="T", content="0")["id"]
+    svc.lib.set_visibility(i, True)
+    with ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(svc.tool, "update", id=i, content=str(n)) for n in range(1, 4)]
+        (svc.lib.s.flags / i).unlink()  # what the web page's switch does
+        assert all(j.result()["public"] is False for j in jobs)
+    assert svc.lib.get(i)["version"] == 4 and not svc.lib.is_public(i)
+
+
+def test_delete_during_updates_leaves_no_half_artifact(svc):
+    i = svc.tool("publish", title="T", content="0")["id"]
+    with ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(svc.tool, "update", id=i, content=str(n)) for n in range(3)]
+        jobs.append(pool.submit(svc.tool, "delete", id=i))
+        [j.result() for j in jobs]
+    assert [p.name for p in svc.lib.s.store.iterdir()] == ["index.json"]
+
+
+# ---------------------------------------------------------------- uploads
+
+
+def test_uploads(svc):
+    code, m = svc.upload("POST", "/api/artifacts", [("a.csv", b"a,b\n1,2\n")], title="Data")
+    assert (code, m["kind"], m["public"]) == (201, "data", False)
+    files = [("index.html", b"<h1>x</h1>"), ("css/a.css", b"body{}")]
+    m = svc.upload("POST", "/api/artifacts", files, title="Site")[1]
+    assert m["kind"] == "site" and (svc.lib.path(m["id"]) / "css/a.css").is_file()
+
+
+@pytest.mark.parametrize("name", ["../x.txt", "/etc/x.txt", "a/../../x.txt", "..", "a\\..\\x.txt", "x" * 300])
+def test_an_upload_cannot_leave_its_folder(svc, name):
+    code, _ = svc.upload("POST", "/api/artifacts", [(name, b"x"), ("ok.txt", b"x")], title="T")
+    assert code == 400 and svc.lib.reindex() == []
+
+
+def test_conflicting_or_missing_files_are_refused(svc):
+    for files, extra in [
+        ([("a", b"x"), ("a", b"y")], {}),
+        ([("a", b"x"), ("a/b", b"y")], {}),
+        ([("a.md", b"x"), ("b.md", b"y")], {"main": "c.md"}),
+    ]:
+        assert svc.upload("POST", "/api/artifacts", files, title="T", **extra)[0] == 400
+
+
+# ---------------------------------------------------------------- command line
+
+
+def test_command_line(svc, src, make):
+    make("convert", "-size", "8x8", "xc:red", src / "pic one.png")
+    doc = src / "my-notes.md"
+    doc.write_text("# x\n\n![p](pic%20one.png)")
+    r = svc.cli("new", doc)
+    assert r.returncode == 0, r.stderr
+    i = r.stdout.strip().split("/")[-2]
+    assert svc.lib.get(i)["title"] == "my notes" and svc.lib.get(i)["kind"] == "markdown"
+    assert (svc.lib.path(i) / "pic one.png").is_file()
+    assert svc.cli("url", i).stdout == r.stdout
+    assert "until" in svc.cli("public", i, "--expires", "7d").stderr
+    assert svc.lib.is_public(i) and "PUB" in svc.cli("ls", "--public").stdout
+    svc.cli("private", i)
+    assert not svc.lib.is_public(i)
+    svc.cli("retitle", i, "Better name")
+    assert "Better name</h1>" in (svc.lib.path(i) / "index.html").read_text()
+    assert "rebuilt" in svc.cli("rebuild").stdout
+    assert svc.cli("rm", i).returncode == 0 and svc.cli("url", i).returncode == 1
+
+
+def test_command_line_folders_stay_folders(svc, src):
+    (src / "a.txt").write_text("x")
+    (src / ".env").write_text("secret")
+    i = svc.cli("new", src).stdout.strip().split("/")[-2]
+    assert svc.lib.get(i)["kind"] == "gallery" and not (svc.lib.path(i) / ".env").exists()
+
+
+# ---------------------------------------------------------------- view counts
+
+
+def test_view_counts(svc):
+    i = svc.tool("publish", title="T", content="x")["id"]
+
+    def line(
+        sec, who="p", vid="aaaaaaaaaaaa", ua="Mozilla/5.0 (iPhone) Safari", file="", stamp="2026-01-01T00:00"
+    ):
+        head = f'{stamp}:{sec:02}.5Z {stamp}:{sec:02}+00:00 200 "GET /t/1798000000/p/-/{i}/{file}?v={who}"'
+        return f'{head} v={who} vid={vid} 10 "{ua}"'
+
+    log = [line(1), line(3), line(20), line(21, vid="b" * 12), line(22, who="o"), line(23, file="og.jpg")]
+    log += [line(24, ua="Slackbot 1.0"), line(25, ua="curl/8"), "garbage", ""]
+    assert svc.http("POST", "/api/stats", "\n".join(log).encode())[1]["counted"] == 4
+    assert svc.http("POST", "/api/stats", "\n".join(log).encode())[1]["counted"] == 0
+    st = svc.tool("search")["artifacts"][0]["stats"]
+    assert (st["views"], st["visitors"]) == ({"o": 1, "t": 0, "p": 3}, 2)
+
+
+def test_stats_tidy_only_expired_flags(library, src):
+    (src / "a.txt").write_text("x")
+    ids = [library.create(src / "a.txt", str(n))["id"] for n in range(3)]
+    for i, text in zip(ids, ("1", "1000000000", "garbage"), strict=True):
+        (library.s.flags / i).write_text(text)
+    stats.collect(library, "")
+    assert sorted(p.name for p in library.s.flags.iterdir()) == sorted([ids[0], ids[2]])

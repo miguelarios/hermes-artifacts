@@ -15,6 +15,7 @@ visibility; web/njs/hermes.js applies the same rule as public_until().
 
 import base64
 import fcntl
+import functools
 import hashlib
 import hmac
 import html
@@ -113,6 +114,17 @@ def _insert_head(page: str, block: str) -> str:
     return '<!doctype html><head><meta charset="utf-8">' + block + "</head>" + page
 
 
+def _writes(method):
+    """Serialize changes to the store, across threads and processes."""
+
+    @functools.wraps(method)
+    def locked(self, *args, **kw):
+        with self._lock("write"):
+            return method(self, *args, **kw)
+
+    return locked
+
+
 class Library:
     def __init__(self, settings: Settings):
         self.s = settings
@@ -166,6 +178,7 @@ class Library:
     def is_public(self, artifact_id: str) -> bool:
         return self.public_until(artifact_id) != 0
 
+    @_writes
     def set_visibility(self, artifact_id: str, public: bool, until: int | None = None) -> None:
         self.get(artifact_id)
         flag = self.s.flags / artifact_id
@@ -179,6 +192,7 @@ class Library:
 
     # ------------------------------------------------------------------ create, update, remove
 
+    @_writes
     def create(self, src: Path, title: str, note: str = "") -> dict:
         artifact_id = "".join(secrets.choice(ALPHABET) for _ in range(10))
         now = now_iso()
@@ -188,6 +202,7 @@ class Library:
         self._finish(meta)
         return meta
 
+    @_writes
     def update(self, artifact_id: str, src: Path, title: str | None = None, note: str | None = None) -> dict:
         meta = self.get(artifact_id)
         meta["version"] = meta.get("version", 1) + 1
@@ -198,6 +213,16 @@ class Library:
         self._finish(meta)
         return meta
 
+    @_writes
+    def rename(self, artifact_id: str, title: str, note: str | None = None) -> dict:
+        meta = self.get(artifact_id) | {"title": title, "updated": now_iso()}
+        if note is not None:
+            meta["note"] = note
+        self._render_again(meta)
+        self._finish(meta)
+        return meta
+
+    @_writes
     def delete(self, artifact_id: str) -> None:
         """Private first, then moved to the trash, never erased."""
         d = self.path(artifact_id)
@@ -206,10 +231,18 @@ class Library:
         d.rename(self.trash / f"{artifact_id}-{time.time_ns()}")
         self.reindex()
 
+    @_writes
     def rebuild(self, artifact_id: str) -> bool:
         """Render again with the current templates: same link, same version. False
         when there is nothing to render from."""
         meta = self.get(artifact_id)
+        if not self._render_again(meta):
+            return False
+        self._finish(meta)
+        return True
+
+    def _render_again(self, meta: dict) -> bool:
+        artifact_id = meta["id"]
         name = Path(meta.get("source", "")).name
         d = self.path(artifact_id)
         stored = viewer.safe_name(name) if name else ""
@@ -222,7 +255,6 @@ class Library:
             if stored != name:
                 (stage / stored).rename(stage / name)
             meta["kind"] = self._build(stage / name, meta)
-        self._finish(meta)
         return True
 
     def _build(self, src: Path, meta: dict) -> str:
