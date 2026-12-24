@@ -15,10 +15,14 @@ You need Docker, two hostnames, and a proxy in front that terminates TLS.
 
 ```bash
 mkdir -p data/store data/flags data/secret brand
+chmod 700 data/secret
 cp .env.example .env     # then edit it
 docker compose up -d
 docker compose exec api hermes-artifacts token add my-agent   # shown once
 ```
+
+The containers run as user 1000. If `id -u` says something else, set `RUN_AS` in `.env` to your
+`uid:gid`, so they can write to `data/`.
 
 | Container | Listens on | Who should reach it |
 |---|---|---|
@@ -53,7 +57,7 @@ Publishing never makes anything public. That is always a separate call.
 
 ## Your data
 
-Everything is files under `data/`, so back up that folder. Deleted artifacts move to `data/trash/`
+Everything is files under `data/`, so back up that folder, and run only one `api` on it. Deleted artifacts move to `data/trash/`
 and are never removed for you. Existing links keep working while `api` is down.
 
 To use your own logo, put `hermes.png`, `apple-touch-icon.png` and `artwork.png` in `brand/`.

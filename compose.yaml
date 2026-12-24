@@ -4,7 +4,7 @@ x-hardening: &hardening
   restart: unless-stopped
   user: "${RUN_AS:-1000:1000}"
   read_only: true
-  tmpfs: [/tmp]
+  tmpfs: ["/tmp:size=256m"]
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
   logging: { driver: json-file, options: { max-size: "10m", max-file: "5" } }
@@ -22,7 +22,6 @@ services:
       - ${DATA:-./data}/secret:/etc/hermes:ro
       - ${BRAND:-./brand}:/brand:ro
     networks: [app]
-    depends_on: { api: { condition: service_healthy } }
 
   content:
     <<: *hardening
@@ -36,7 +35,6 @@ services:
       - ${DATA:-./data}/secret:/etc/hermes:ro
       - ${BRAND:-./brand}:/brand:ro
     networks: [content]
-    depends_on: { api: { condition: service_healthy } }
 
   # Never route a public hostname or port here.
   api:
@@ -57,6 +55,8 @@ services:
       - ${DATA:-./data}:/data
       - ${BRAND:-./brand}:/brand:ro
     networks: [content]
+    mem_limit: ${API_MEMORY:-3g}
+    pids_limit: 512
 
 networks:
   app:

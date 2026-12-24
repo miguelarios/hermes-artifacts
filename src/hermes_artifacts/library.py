@@ -91,7 +91,9 @@ def _write(path: Path, text: str, mode: int = 0o644) -> None:
     """Write through a rename, so nobody ever reads half a file."""
     tmp = path.with_name(f".{secrets.token_hex(8)}.tmp")
     try:
-        tmp.write_text(text, encoding="utf-8")
+        # Created with owner-only access, so a secret is never readable, even briefly.
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            f.write(text.encode("utf-8"))
         os.chmod(tmp, mode)
         tmp.replace(path)
     finally:
@@ -137,13 +139,15 @@ def _clean(text: str) -> str:
     return text.encode("utf-8", "replace").decode("utf-8")
 
 
-def _writes(method):
-    """Serialize changes to the store, across threads and processes."""
+def _one_at_a_time(method):
+    """Serialize changes to the same artifact, across threads and processes. A slow
+    build must not hold up other artifacts, so locks are shared by few of them."""
 
     @functools.wraps(method)
-    def locked(self, *args, **kw):
-        with self._lock("write"):
-            return method(self, *args, **kw)
+    def locked(self, artifact_id, *args, **kw):
+        self.path(artifact_id)
+        with self._lock(f"artifact-{artifact_id[0]}"):
+            return method(self, artifact_id, *args, **kw)
 
     return locked
 
@@ -156,9 +160,9 @@ class Library:
             d.mkdir(parents=True, exist_ok=True)
         self._recover()
 
-    @_writes
     def _recover(self) -> None:
-        """Finish or undo whatever a crash interrupted."""
+        """Finish or undo whatever a crash interrupted. Only one service may use a
+        data directory, or this would remove builds the other one is working on."""
         for old in self.s.store.glob(".old-*"):
             live = self.s.store / old.name.removeprefix(".old-")
             if live.exists():
@@ -205,21 +209,21 @@ class Library:
         """0 = private, None = public with no expiry, else the unix expiry."""
         self.path(artifact_id)
         try:
-            text = (self.s.flags / artifact_id).read_text(encoding="utf-8").strip()
-        except (OSError, ValueError):
+            raw = (self.s.flags / artifact_id).read_bytes()
+        except OSError:
             return 0
-        if text == "1":
+        if not re.fullmatch(rb"(1|[0-9]{10})\n?", raw):  # the exact rule in hermes.js
+            return 0
+        until = int(raw)
+        if until == 1:
             return None
-        if not re.fullmatch(r"[0-9]{10}", text):
-            return 0
-        until = int(text)
         return until if until > time.time() else 0
 
     def is_public(self, artifact_id: str) -> bool:
         return self.public_until(artifact_id) != 0
 
-    @_writes
     def set_visibility(self, artifact_id: str, public: bool, until: int | None = None) -> None:
+        """Takes no lock: going private must never wait for a build."""
         self.path(artifact_id)
         flag = self.s.flags / artifact_id
         if not public:  # first, so it works even when the artifact itself is damaged
@@ -230,18 +234,19 @@ class Library:
             if until is not None and not time.time() < until <= MAX_EXPIRY:
                 raise ValueError("the expiry must be in the future")
             _write(flag, "1" if until is None else str(int(until)))
+            if not self.path(artifact_id).exists() and not (self.s.store / f".old-{artifact_id}").exists():
+                flag.unlink(missing_ok=True)  # deleted meanwhile
         self.reindex()
 
     # ------------------------------------------------------------------ create, update, remove
 
-    @_writes
     def create(self, src: Path, title: str, note: str = "") -> dict:
         now = now_iso()
         meta = {"id": self._new_id(), "title": _clean(title), "kind": "", "source": _clean(src.name)}
         meta |= {"note": _clean(note), "created": now, "updated": now, "version": 1}
         return self._publish(meta, src)
 
-    @_writes
+    @_one_at_a_time
     def update(self, artifact_id: str, src: Path, title: str | None = None, note: str | None = None) -> dict:
         meta = self.get(artifact_id)
         meta["version"] = meta.get("version", 1) + 1
@@ -250,23 +255,24 @@ class Library:
             meta["note"] = _clean(note)
         return self._publish(meta, src)
 
-    @_writes
+    @_one_at_a_time
     def rename(self, artifact_id: str, title: str, note: str | None = None) -> dict:
         meta = self.get(artifact_id) | {"title": _clean(title), "updated": now_iso()}
         if note is not None:
             meta["note"] = _clean(note)
         return self._render_again(meta) or self._publish(meta, None)
 
-    @_writes
+    @_one_at_a_time
     def delete(self, artifact_id: str) -> None:
         """Private first, then moved to the trash, never erased."""
         d = self.path(artifact_id)
-        self.get(artifact_id)
         (self.s.flags / artifact_id).unlink(missing_ok=True)
+        if not d.is_dir():
+            raise NotFound("no such artifact")
         d.rename(self.trash / f"{artifact_id}-{time.time_ns()}")
         self.reindex()
 
-    @_writes
+    @_one_at_a_time
     def rebuild(self, artifact_id: str) -> bool:
         """Render again with the current templates: same link, same version. False
         when there is nothing to render from."""
@@ -444,6 +450,7 @@ class Library:
         except (OSError, ValueError) as e:
             log.warning("PDF export skipped: %s", e)
             return False
+        diagrams = '<pre class="mermaid">' in (d / "index.html").read_text(encoding="utf-8")
         # The page may only load from the content server. Everything else, loopback
         # included, goes to a dead proxy.
         with tempfile.TemporaryDirectory(prefix="chrome-") as profile:
@@ -451,6 +458,8 @@ class Library:
                 [
                     self.s.pdf_browser,
                     *([] if self.s.pdf_browser_sandbox else ["--no-sandbox"]),
+                    # Only diagrams need scripts, so other documents print without any.
+                    *([] if diagrams else ["--blink-settings=scriptEnabled=false"]),
                     "--disable-gpu",
                     f"--user-data-dir={profile}",
                     "--no-first-run",

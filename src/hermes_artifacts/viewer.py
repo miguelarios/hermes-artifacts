@@ -59,6 +59,7 @@ def U(name):
 
 RESERVED = {
     "index.html",
+    "index.htm",
     "meta.json",
     "og.jpg",
     "apple-touch-icon.png",

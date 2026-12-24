@@ -62,12 +62,13 @@ function now() { return Math.floor(Date.now() / 1000); }
 function until(id) {
     let s;
     try { s = fs.readFileSync(`/srv/flags/${id}`).toString(); } catch (e) { return 0; }
-    // Fail closed: only "1" (no expiry) or a 10-digit time is public.
-    s = s.trim();
+    // Fail closed: only "1" (no expiry) or a 10-digit time is public. No trimming:
+    // library.py applies the same rule to the raw bytes.
+    // The length check matters: in njs, $ also matches before a final newline.
+    if (s.endsWith('\n')) { s = s.slice(0, -1); }
     if (s === '1') { return Infinity; }
-    const m = s.match(/^(\d{10})$/);
-    if (!m) { return 0; }
-    const t = Number(m[1]);
+    if (s.length !== 10 || !/^[0-9]{10}/.test(s)) { return 0; }
+    const t = Number(s);
     return t > now() ? t : 0;
 }
 

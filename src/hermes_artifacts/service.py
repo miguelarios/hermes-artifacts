@@ -11,6 +11,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import anyio
 from fastapi import FastAPI, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
@@ -32,42 +33,74 @@ MAX_FILES = 500
 
 
 class RequireToken:
-    """Every path except /healthz needs a known agent's bearer token."""
+    """Every path except /healthz needs a known agent's bearer token. Also refuses
+    oversized uploads before any of the body is read."""
 
-    def __init__(self, app, tokens: Tokens):
-        self.app, self.tokens = app, tokens
+    def __init__(self, app, tokens: Tokens, max_body: int):
+        self.app, self.tokens, self.max_body = app, tokens, max_body
+
+    def _too_big(self, headers: dict) -> str | None:
+        if b"transfer-encoding" in headers:
+            return "send a Content-Length"
+        length = headers.get(b"content-length", b"0")
+        return "upload too large" if not length.isdigit() or int(length) > self.max_body else None
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "lifespan" or (scope["type"] == "http" and scope["path"] == "/healthz"):
             return await self.app(scope, receive, send)
         if scope["type"] != "http":
             return None
-        value = dict(scope["headers"]).get(b"authorization", b"").decode("latin-1")
-        scheme, _, token = value.partition(" ")
+        incoming = dict(scope["headers"])
+        scheme, _, token = incoming.get(b"authorization", b"").decode("latin-1").partition(" ")
         agent = None
         if scheme.lower() == "bearer" and token:
-            agent = await run_in_threadpool(self.tokens.agent, token.strip())
+            agent = self.tokens.agent(token.strip())  # one tiny file; never waits for a thread
         if not agent:
             headers = {"WWW-Authenticate": "Bearer"}
             return await JSONResponse({"error": "missing or unknown token"}, 401, headers)(
                 scope, receive, send
             )
-        log.info("%s %s %s", agent, scope["method"], scope["path"])
+        log.info("%s %s %r", agent, scope["method"], scope["path"][:200])
+        if problem := self._too_big(incoming):
+            return await JSONResponse({"error": problem}, 413)(scope, receive, send)
         return await self.app(scope, receive, send)
 
 
-def _mcp(pub: Publisher) -> MCPServer:
+class Busy(RuntimeError):
+    """Too many builds are already waiting."""
+
+
+class Builds:
+    """Page builds get a few threads of their own, so a slow one never holds up
+    listing, sharing or taking something private."""
+
+    def __init__(self, at_once: int = 3, waiting: int = 30):
+        self.limiter, self.room = anyio.CapacityLimiter(at_once), at_once + waiting
+
+    async def run(self, fn: Callable, *args) -> Any:
+        if self.room <= 0:
+            raise Busy("too many pages are being built; try again in a minute")
+        self.room -= 1  # no await since the check, so a burst cannot slip past it
+        try:
+            return await anyio.to_thread.run_sync(fn, *args, limiter=self.limiter)
+        finally:
+            self.room += 1
+
+
+def _mcp(pub: Publisher, builds: Builds) -> MCPServer:
     server = MCPServer(
         "artifacts",
         instructions="Publish documents, pages and data as links. New artifacts are always private. "
         "Only make one public when the user asks for that.",
     )
 
-    async def call(fn: Callable, *args) -> Any:
+    async def call(fn: Callable, *args, run: Callable = run_in_threadpool) -> Any:
         try:
-            return await run_in_threadpool(fn, *args)
+            return await run(fn, *args)
         except NotFound:
             raise ValueError("no artifact with that id") from None
+        except Busy as e:
+            raise ValueError(str(e)) from None
 
     def tool(read_only=False, destructive=False, idempotent=True):
         hints = {"readOnlyHint": read_only, "destructiveHint": destructive}
@@ -83,7 +116,7 @@ def _mcp(pub: Publisher) -> MCPServer:
         """Create a new private artifact from text and return its link. To revise an
         existing one, use update so the link stays the same. Files such as images and
         PDFs are uploaded over HTTP instead."""
-        return await call(pub.publish_text, title, content, kind, note)
+        return await call(pub.publish_text, title, content, kind, note, run=builds.run)
 
     @tool(idempotent=False)
     async def update(
@@ -95,7 +128,7 @@ def _mcp(pub: Publisher) -> MCPServer:
     ) -> dict[str, Any]:
         """Publish a new version of an artifact at the same link. Its visibility does
         not change, so an update to a public artifact is public at once."""
-        return await call(pub.update_text, id, content, kind, title, note)
+        return await call(pub.update_text, id, content, kind, title, note, run=builds.run)
 
     @tool()
     async def set_visibility(
@@ -141,7 +174,8 @@ class Rename(BaseModel):
 def create_app(settings: Settings | None = None) -> RequireToken:
     s = settings or load()
     pub = Publisher(Library(s))
-    server = _mcp(pub)
+    builds = Builds()
+    server = _mcp(pub, builds)
     hosts = [*s.api_hosts, "127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*"]
     mcp_app = server.streamable_http_app(
         stateless_http=True,
@@ -166,6 +200,10 @@ def create_app(settings: Settings | None = None) -> RequireToken:
     @api.exception_handler(BadRequest)
     async def refused(_, e):
         return JSONResponse({"error": str(e)}, 400)
+
+    @api.exception_handler(Busy)
+    async def busy(_, e):
+        return JSONResponse({"error": str(e)}, 503, {"Retry-After": "60"})
 
     @api.exception_handler(RenderError)
     async def unrendered(_, e):
@@ -220,7 +258,7 @@ def create_app(settings: Settings | None = None) -> RequireToken:
     ):
         with tempfile.TemporaryDirectory() as d:
             src = await receive(files, d, main, folder)
-            return await run_in_threadpool(pub.publish_file, src, title, note)
+            return await builds.run(pub.publish_file, src, title, note, Path(d) / "upload" if main else None)
 
     @api.get("/api/artifacts/{artifact_id}")
     async def get_artifact(artifact_id: str):
@@ -238,11 +276,11 @@ def create_app(settings: Settings | None = None) -> RequireToken:
         await run_in_threadpool(pub.view, artifact_id)
         with tempfile.TemporaryDirectory() as d:
             src = await receive(files, d, main, folder)
-            return await run_in_threadpool(pub.update_file, artifact_id, src, title, note)
+            return await builds.run(pub.update_file, artifact_id, src, title, note)
 
     @api.patch("/api/artifacts/{artifact_id}")
     async def rename(artifact_id: str, body: Rename):
-        return await run_in_threadpool(pub.rename, artifact_id, body.title, body.note)
+        return await builds.run(pub.rename, artifact_id, body.title, body.note)
 
     @api.put("/api/artifacts/{artifact_id}/visibility")
     async def visibility(artifact_id: str, body: Visibility):
@@ -250,7 +288,7 @@ def create_app(settings: Settings | None = None) -> RequireToken:
 
     @api.post("/api/artifacts/{artifact_id}/rebuild")
     async def rebuild(artifact_id: str):
-        return {"id": artifact_id, "rebuilt": await run_in_threadpool(pub.lib.rebuild, artifact_id)}
+        return {"id": artifact_id, "rebuilt": await builds.run(pub.lib.rebuild, artifact_id)}
 
     @api.delete("/api/artifacts/{artifact_id}")
     async def delete(artifact_id: str):
@@ -267,4 +305,4 @@ def create_app(settings: Settings | None = None) -> RequireToken:
         return await run_in_threadpool(stats.collect, pub.lib, body.decode("utf-8", "replace"))
 
     api.mount("/", mcp_app)
-    return RequireToken(api, Tokens(s.data_dir / "secret" / "agents.json"))
+    return RequireToken(api, Tokens(s.agents), s.max_upload + 1024 * 1024)

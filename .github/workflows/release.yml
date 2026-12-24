@@ -26,8 +26,13 @@ jobs:
           grep -q "^## $v" CHANGELOG.md || { echo "CHANGELOG.md has no section for $v"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
-  images:
+  tests:
     needs: check
+    if: needs.check.outputs.version
+    uses: ./.github/workflows/ci.yml
+
+  images:
+    needs: [check, tests]
     if: needs.check.outputs.version
     uses: ./.github/workflows/images.yml
     permissions:
@@ -41,6 +46,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      packages: write
     env:
       VERSION: ${{ needs.check.outputs.version }}
       GH_TOKEN: ${{ github.token }}
@@ -49,3 +55,10 @@ jobs:
       - run: |
           awk -v v="$VERSION" '/^## /{on=($2==v); next} on' CHANGELOG.md > notes.md
           gh release create "v$VERSION" --target "$GITHUB_SHA" --title "v$VERSION" --notes-file notes.md
+      - name: Point latest at this release
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for name in web api; do
+            image=ghcr.io/miguelarios/hermes-artifacts-$name
+            docker buildx imagetools create -t "$image:latest" "$image:$VERSION"
+          done

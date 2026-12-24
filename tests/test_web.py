@@ -300,6 +300,34 @@ def test_njs_and_python_agree_on_malformed_flags(site, text):
     assert not site.library.is_public(site.public)
 
 
+@pytest.mark.parametrize(
+    "raw", [b"\xef\xbb\xbf1", b"1\x1c", b"1\xc2\x85", b"1 ", b" 1", b"1\r\n", b"1\n\n", b"1\0"]
+)
+def test_njs_and_python_trim_nothing(site, raw):
+    (site.library.s.flags / site.public).write_bytes(raw)
+    assert site.get(f"/a/{site.public}/", VISITOR).status == 404
+    assert not site.library.is_public(site.public)
+
+
+def test_a_final_newline_is_fine(site):
+    site.flag(site.public, "1\n")
+    assert site.get(f"/a/{site.public}/", VISITOR).status == 200
+    assert site.library.is_public(site.public)
+
+
+def test_only_the_page_we_generate_escapes_the_sandbox(site):
+    """index.htm in a viewer artifact would be uploaded, never ours."""
+    page = site.library.path(site.private) / "index.htm"
+    page.write_text("<script>1</script>")
+    link = site.link(site.private, OWNER)
+    ours, theirs = site.content(link), site.content(link + "index.htm")
+    page.unlink()
+    assert ours.status == theirs.status == 200
+    assert "sandbox" not in ours.headers["content-security-policy"]
+    assert "sandbox" in theirs.headers["content-security-policy"]
+    assert "connect-src 'none'" in theirs.headers["content-security-policy"]
+
+
 # ---------------------------------------------------------------- caching, downloads, logs
 
 

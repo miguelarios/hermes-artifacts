@@ -1,6 +1,7 @@
 """The service over real HTTP, with a real MCP client and the real command line."""
 
 import asyncio
+import dataclasses
 import json
 import os
 import socket
@@ -18,7 +19,8 @@ import uvicorn
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from hermes_artifacts import stats
+from hermes_artifacts import stats, viewer
+from hermes_artifacts.library import Library
 from hermes_artifacts.service import create_app
 from hermes_artifacts.tokens import Tokens
 
@@ -26,7 +28,7 @@ from hermes_artifacts.tokens import Tokens
 class Service:
     def __init__(self, library):
         self.lib = library
-        self.tokens = Tokens(library.s.data_dir / "secret" / "agents.json")
+        self.tokens = Tokens(library.s.agents)
         self.token = self.tokens.add("tester")
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -187,6 +189,82 @@ def test_a_bad_expiry_never_publishes(svc, expires):
 
 
 # ---------------------------------------------------------------- retries and races
+
+
+@pytest.mark.parametrize("expires", ["", " "])
+def test_an_empty_expiry_is_refused(svc, expires):
+    i = svc.upload("POST", "/api/artifacts", [("a.txt", b"x")], title="T")[1]["id"]
+    assert svc.http("PUT", f"/api/artifacts/{i}/visibility", {"public": True, "expires": expires})[0] == 400
+    assert not svc.lib.is_public(i)
+
+
+def test_a_retry_only_returns_the_very_same_publish(svc):
+    def send(image=b"one"):
+        files = [("d.md", b"![p](p.png)"), ("p.png", image)]
+        return svc.upload("POST", "/api/artifacts", files, title="T", main="d.md")[1]["id"]
+
+    first = send()
+    assert send() == first
+    assert send(image=b"two") != first
+    svc.http("PUT", f"/api/artifacts/{first}/visibility", {"public": True})
+    second = send()
+    assert second != first and not svc.lib.is_public(second)
+    svc.lib.rename(second, "Renamed")
+    assert send() not in (first, second)
+
+
+def test_a_slow_build_holds_up_nothing_else(svc, src, monkeypatch):
+    (src / "a.txt").write_text("x")
+    other = svc.lib.create(src / "a.txt", "Other")["id"]
+    svc.lib.set_visibility(other, True)
+    release, real = threading.Event(), viewer.render
+
+    def slow(*a, **kw):
+        release.wait(60)
+        return real(*a, **kw)
+
+    def send(n):
+        return svc.upload("POST", "/api/artifacts", [("a.txt", b"x")], title=f"T{n}")[0]
+
+    monkeypatch.setattr(viewer, "render", slow)
+    with ThreadPoolExecutor(50) as pool:
+        jobs = [pool.submit(send, n) for n in range(45)]
+        try:
+            time.sleep(2)
+            start = time.monotonic()
+            assert svc.http("PUT", f"/api/artifacts/{other}/visibility", {"public": False})[0] == 200
+            assert svc.http("GET", "/api/artifacts")[0] == 200
+            assert time.monotonic() - start < 3
+        finally:
+            release.set()
+        codes = [j.result() for j in jobs]
+    assert set(codes) == {201, 503}
+
+
+def test_oversized_uploads_are_refused_unread(library):
+    small = Service(Library(dataclasses.replace(library.s, max_upload=1000)))
+    head = f"POST /api/artifacts HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {small.token}\r\n"
+    try:
+        for length in ("Content-Length: 99999999", "Transfer-Encoding: chunked"):
+            with socket.create_connection(("127.0.0.1", small.port), timeout=10) as c:
+                c.sendall(f"{head}{length}\r\n\r\n".encode())
+                assert b" 413 " in c.recv(200), length
+    finally:
+        small.server.should_exit = True
+        small.thread.join()
+
+
+def test_the_log_cannot_be_forged(svc, caplog):
+    with caplog.at_level("INFO"):
+        svc.http("GET", "/api/artifacts/x%0aINFO%20other-agent%20DELETE")
+    lines = [r.getMessage() for r in caplog.records if "other-agent" in r.getMessage()]
+    assert lines and not any("\n" in x for x in lines)
+
+
+def test_control_characters_are_refused(svc):
+    file = [("a.txt", b"x")]
+    assert svc.upload("POST", "/api/artifacts", file, title="a\0b")[0] == 400
+    assert svc.upload("POST", "/api/artifacts", file, title="a", note="b\x1b")[0] == 400
 
 
 def test_a_retried_publish_is_one_artifact(svc):

@@ -1,4 +1,4 @@
-"""Per-agent bearer tokens. Only hashes are stored: DATA_DIR/secret/agents.json."""
+"""Per-agent bearer tokens. Only hashes are stored: DATA_DIR/agents/agents.json."""
 
 import hashlib
 import hmac

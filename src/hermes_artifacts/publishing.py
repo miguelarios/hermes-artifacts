@@ -13,6 +13,7 @@ from .library import Library, _write
 
 RETRY_WINDOW = 15 * 60  # the same publish again within this many seconds is a retry
 MAX_TEXT = 4_000_000
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 KINDS = {
     "markdown": "document.md",
     "html": "page.html",
@@ -30,6 +31,8 @@ class BadRequest(ValueError):
 
 def clean_title(title: str) -> str:
     title = re.sub(r"\s+", " ", title).strip()
+    if CONTROL.search(title):
+        raise BadRequest("title has control characters")
     if not title:
         raise BadRequest("title is required")
     if len(title) > 200:
@@ -40,6 +43,8 @@ def clean_title(title: str) -> str:
 def clean_note(note: str | None) -> str | None:
     if note is not None and len(note) > 1000:
         raise BadRequest("note is too long (1000 characters at most)")
+    if note and CONTROL.search(note):
+        raise BadRequest("note has control characters")
     return note
 
 
@@ -81,7 +86,8 @@ class Publisher:
     def __init__(self, library: Library):
         self.lib = library
         self._recent = library.s.data_dir / "recent.json"
-        self._publishing = threading.Lock()
+        self._guard = threading.Lock()
+        self._busy: dict[str, tuple[threading.Lock, int]] = {}  # publishes under way, by content
 
     def view(self, artifact_id: str) -> dict:
         m = self.lib.get(artifact_id)
@@ -89,31 +95,46 @@ class Publisher:
         keep = {k: m.get(k) for k in ("id", "title", "kind", "note", "version", "created", "updated")}
         return keep | {"url": self.lib.url(m["id"]), "public": until != 0, "expires": until or None}
 
-    def publish_file(self, src: Path, title: str, note: str = "") -> dict:
-        """Create a private artifact. Sending the same thing again shortly after
-        returns the first one, so a client that timed out can safely retry."""
+    def publish_file(self, src: Path, title: str, note: str = "", root: Path | None = None) -> dict:
+        """Create a private artifact from src. root holds everything that was sent,
+        when that is more than src. Sending the same thing again shortly after returns
+        the first artifact, so a client that timed out can safely retry."""
         title, note = clean_title(title), clean_note(note) or ""
-        digest = hashlib.sha256(json.dumps([src.name, title, note]).encode())
-        files = [src] if src.is_file() else sorted(p for p in src.rglob("*") if p.is_file())
+        root = root or src
+        digest = hashlib.sha256(json.dumps([src.name, str(src.relative_to(root)), title, note]).encode())
+        files = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file())
         for p in files:
-            digest.update(str(p.relative_to(src)).encode() + b"\0")
+            digest.update(str(p.relative_to(root)).encode() + b"\0")
             with open(p, "rb") as f:
                 digest.update(hashlib.file_digest(f, "sha256").digest())
         key = digest.hexdigest()
-        with self._publishing:
-            recent = self._load_recent()
-            if (hit := recent.get(key)) and self._exists(hit["id"]):
-                return self.view(hit["id"])
-            meta = self.lib.create(src, title, note)
-            recent[key] = {"id": meta["id"], "at": time.time()}
-            _write(self._recent, json.dumps(recent), 0o600)
+        with self._guard:
+            lock, waiting = self._busy.get(key, (threading.Lock(), 0))
+            self._busy[key] = (lock, waiting + 1)
+        try:
+            with lock:  # only a retry of the same thing waits here
+                hit = self._load_recent().get(key)
+                if hit and self._untouched(hit):
+                    return self.view(hit["id"])
+                meta = self.lib.create(src, title, note)
+                with self._guard:
+                    recent = self._load_recent()
+                    recent[key] = {"id": meta["id"], "meta": meta, "at": time.time()}
+                    _write(self._recent, json.dumps(recent), 0o600)
+        finally:
+            with self._guard:
+                lock, waiting = self._busy.pop(key)
+                if waiting > 1:
+                    self._busy[key] = (lock, waiting - 1)
         return self.view(meta["id"])
 
-    def _exists(self, artifact_id: str) -> bool:
+    def _untouched(self, hit: dict) -> bool:
+        """Still exactly what that publish made: private, and not revised or renamed."""
         try:
-            return self.lib.get(artifact_id).get("version") == 1
+            same = self.lib.get(hit["id"]) == hit.get("meta")
         except LookupError:
             return False
+        return same and not self.lib.is_public(hit["id"])
 
     def _load_recent(self) -> dict:
         try:
@@ -150,9 +171,10 @@ class Publisher:
             return self.update_file(artifact_id, self._text_file(d, content, kind), title, note)
 
     def set_visibility(self, artifact_id: str, public: bool, expires: str | None = None) -> dict:
-        if expires and not public:
+        # An empty expires is a mistake (an unset variable, say), never "no expiry".
+        if expires is not None and not public:
             raise BadRequest("expires only applies when making an artifact public")
-        self.lib.set_visibility(artifact_id, public, parse_expiry(expires) if expires else None)
+        self.lib.set_visibility(artifact_id, public, None if expires is None else parse_expiry(expires))
         return self.view(artifact_id)
 
     def search(self, query: str = "", limit: int = 50) -> list[dict]:

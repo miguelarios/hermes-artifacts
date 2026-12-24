@@ -17,6 +17,7 @@ APP_LISTEN=127.0.0.1:18090
 CONTENT_LISTEN=127.0.0.1:18091
 API_LISTEN=127.0.0.1:18092
 EOF
+dc up -d --wait app content # links must not need the API, not even at startup
 dc up -d --wait
 export ARTIFACTS_URL=http://127.0.0.1:18092 ARTIFACTS_TOKEN
 ARTIFACTS_TOKEN=$(dc exec -T api hermes-artifacts token add smoke)

@@ -40,6 +40,11 @@ class Settings:
         return self.data_dir / "flags"
 
     @property
+    def agents(self) -> Path:
+        """Token hashes. Not in secret/, which the web containers can read."""
+        return self.data_dir / "agents" / "agents.json"
+
+    @property
     def token_key(self) -> Path:
         return self.data_dir / "secret" / "token.key"
 

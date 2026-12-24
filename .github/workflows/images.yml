@@ -51,6 +51,11 @@ jobs:
       - run: |
           docker load < images.tgz
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # A published version never changes. Release a new one instead.
           for image in "$WEB" "$API"; do
-            for tag in "$VERSION" latest; do docker tag "$image:ci" "$image:$tag"; docker push "$image:$tag"; done
+            if docker manifest inspect "$image:$VERSION" >/dev/null 2>&1; then echo "$image:$VERSION exists"; exit 1; fi
+          done
+          for image in "$WEB" "$API"; do
+            docker tag "$image:ci" "$image:$VERSION"
+            docker push "$image:$VERSION"
           done
