@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<policymap>
+  <!-- No script-like or remote formats, no external programs. -->
+  <policy domain="delegate" rights="none" pattern="*"/>
+  <policy domain="coder" rights="none" pattern="{PS,PS2,PS3,EPS,EPSF,EPSI,EPI,PDF,PDFA,XPS,PCL,SVG,SVGZ,MSVG,RSVG,MVG,MSL,TEXT,TXT,HTTP,HTTPS,FTP,URL,EPHEMERAL,LABEL,PANGO,VID,VIDEO}"/>
+  <policy domain="path" rights="none" pattern="@*"/>
+  <policy domain="resource" name="memory" value="512MiB"/>
+  <policy domain="resource" name="map" value="1GiB"/>
+  <policy domain="resource" name="disk" value="1GiB"/>
+  <policy domain="resource" name="width" value="32KP"/>
+  <policy domain="resource" name="height" value="32KP"/>
+  <policy domain="resource" name="time" value="60"/>
+</policymap>

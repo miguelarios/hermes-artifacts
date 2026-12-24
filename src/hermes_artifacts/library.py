@@ -47,15 +47,7 @@ SHIM_START, SHIM_END = "<!--hermes-shim-->", "<!--/hermes-shim-->"
 VIEWER_MARK = ".hermes-viewer"  # nginx only exempts index.html from the sandbox when this exists
 FRAME_JSON = ".frame.json"  # what the frame page needs; a dotfile, so never served
 RAW_KINDS = ("html", "site")  # served as they are: always sandboxed, never marked
-GENERATED = (
-    "index.html",
-    "meta.json",
-    "og.jpg",
-    "apple-touch-icon.png",
-    "hermes-export.*",
-    FRAME_JSON,
-    VIEWER_MARK,
-)
+STAGING = ".staging"  # marks a directory that is still being built
 
 
 def _template(name: str) -> str:
@@ -81,10 +73,10 @@ def file_slug(title: str) -> str:
 
 
 def caption_text(s: str) -> str:
-    """Literal text for ImageMagick's caption:. It expands % and backslash escapes,
-    and reads a file when the text starts with @."""
+    """Literal text for ImageMagick's caption:. It expands %, backslash escapes and
+    HTML entities, and reads a file when the text starts with @."""
     s = re.sub(r"[\x00-\x1f\x7f]+", " ", s).strip()
-    s = s.replace("\\", "\\\\").replace("%", "%%")
+    s = s.replace("&", "&amp;").replace("\\", "\\\\").replace("%", "%%")
     return "\u200b" + s if s.startswith("@") else s
 
 
@@ -97,7 +89,7 @@ def exports_json(meta: dict) -> str:
 
 def _write(path: Path, text: str, mode: int = 0o644) -> None:
     """Write through a rename, so nobody ever reads half a file."""
-    tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}.tmp")
+    tmp = path.with_name(f".{secrets.token_hex(8)}.tmp")
     try:
         tmp.write_text(text, encoding="utf-8")
         os.chmod(tmp, mode)
@@ -106,12 +98,43 @@ def _write(path: Path, text: str, mode: int = 0o644) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _find_head(page: str) -> re.Match | None:
+    """The <head> tag, looked for only where a real one would be."""
+    return re.search(r"<head(\s[^>]{0,1000})?>", page[:65536], re.I)
+
+
 def _insert_head(page: str, block: str) -> str:
-    if m := re.search(r"<head(\s[^>]*)?>", page, re.I):
+    if m := _find_head(page):
         return page[: m.end()] + block + page[m.end() :]
-    if m := re.search(r"<html[^>]*>", page, re.I):
+    if m := re.search(r"<html[^>]{0,1000}>", page[:65536], re.I):
         return page[: m.end()] + "<head>" + block + "</head>" + page[m.end() :]
     return '<!doctype html><head><meta charset="utf-8">' + block + "</head>" + page
+
+
+def _strip(page: str, start: str, end: str) -> str:
+    """Remove a block we inserted earlier."""
+    a = page.find(start)
+    b = page.find(end, a) if a >= 0 else -1
+    return page[:a] + page[b + len(end) :] if b >= 0 else page
+
+
+def _decode(raw: bytes) -> str:
+    """Raw pages are always served as UTF-8, so other encodings are converted."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", "replace")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        m = re.search(rb"charset\s{0,9}=\s{0,9}[\"']?([A-Za-z0-9_-]{1,40})", raw[:4096])
+    try:
+        return raw.decode(m[1].decode() if m else "cp1252", "replace")
+    except LookupError:
+        return raw.decode("cp1252", "replace")
+
+
+def _clean(text: str) -> str:
+    """Text that can always be written as UTF-8."""
+    return text.encode("utf-8", "replace").decode("utf-8")
 
 
 def _writes(method):
@@ -131,6 +154,23 @@ class Library:
         self.trash = settings.data_dir / "trash"
         for d in (settings.store, settings.flags, self.trash):
             d.mkdir(parents=True, exist_ok=True)
+        self._recover()
+
+    @_writes
+    def _recover(self) -> None:
+        """Finish or undo whatever a crash interrupted."""
+        for old in self.s.store.glob(".old-*"):
+            live = self.s.store / old.name.removeprefix(".old-")
+            if live.exists():
+                shutil.rmtree(old, ignore_errors=True)
+            else:
+                old.rename(live)
+        for mark in self.s.store.glob(f"*/{STAGING}"):
+            try:
+                self.get(mark.parent.name)  # swapped in already, only the mark was left
+                mark.unlink()
+            except NotFound:
+                shutil.rmtree(mark.parent, ignore_errors=True)
 
     # ------------------------------------------------------------------ paths and metadata
 
@@ -143,12 +183,12 @@ class Library:
 
     def get(self, artifact_id: str) -> dict:
         try:
-            return json.loads((self.path(artifact_id) / "meta.json").read_text(encoding="utf-8"))
-        except FileNotFoundError:
+            meta = json.loads((self.path(artifact_id) / "meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             raise NotFound("no such artifact") from None
-
-    def _save(self, meta: dict) -> None:
-        _write(self.path(meta["id"]) / "meta.json", json.dumps(meta, indent=2))
+        if not isinstance(meta, dict) or meta.get("id") != artifact_id:
+            raise NotFound("no such artifact")
+        return meta
 
     def url(self, artifact_id: str) -> str:
         return f"{self.s.app_origin}/a/{artifact_id}/"
@@ -180,11 +220,13 @@ class Library:
 
     @_writes
     def set_visibility(self, artifact_id: str, public: bool, until: int | None = None) -> None:
-        self.get(artifact_id)
+        self.path(artifact_id)
         flag = self.s.flags / artifact_id
-        if not public:
+        if not public:  # first, so it works even when the artifact itself is damaged
             flag.unlink(missing_ok=True)
+            self.get(artifact_id)
         else:
+            self.get(artifact_id)
             if until is not None and not time.time() < until <= MAX_EXPIRY:
                 raise ValueError("the expiry must be in the future")
             _write(flag, "1" if until is None else str(int(until)))
@@ -194,33 +236,26 @@ class Library:
 
     @_writes
     def create(self, src: Path, title: str, note: str = "") -> dict:
-        artifact_id = "".join(secrets.choice(ALPHABET) for _ in range(10))
         now = now_iso()
-        meta = {"id": artifact_id, "title": title, "kind": "", "source": src.name, "note": note}
-        meta |= {"created": now, "updated": now, "version": 1}
-        meta["kind"] = self._build(src, meta)
-        self._finish(meta)
-        return meta
+        meta = {"id": self._new_id(), "title": _clean(title), "kind": "", "source": _clean(src.name)}
+        meta |= {"note": _clean(note), "created": now, "updated": now, "version": 1}
+        return self._publish(meta, src)
 
     @_writes
     def update(self, artifact_id: str, src: Path, title: str | None = None, note: str | None = None) -> dict:
         meta = self.get(artifact_id)
         meta["version"] = meta.get("version", 1) + 1
-        meta |= {"title": title or meta["title"], "source": src.name, "updated": now_iso()}
+        meta |= {"title": _clean(title or meta["title"]), "source": _clean(src.name), "updated": now_iso()}
         if note is not None:
-            meta["note"] = note
-        meta["kind"] = self._build(src, meta)
-        self._finish(meta)
-        return meta
+            meta["note"] = _clean(note)
+        return self._publish(meta, src)
 
     @_writes
     def rename(self, artifact_id: str, title: str, note: str | None = None) -> dict:
-        meta = self.get(artifact_id) | {"title": title, "updated": now_iso()}
+        meta = self.get(artifact_id) | {"title": _clean(title), "updated": now_iso()}
         if note is not None:
-            meta["note"] = note
-        self._render_again(meta)
-        self._finish(meta)
-        return meta
+            meta["note"] = _clean(note)
+        return self._render_again(meta) or self._publish(meta, None)
 
     @_writes
     def delete(self, artifact_id: str) -> None:
@@ -235,71 +270,80 @@ class Library:
     def rebuild(self, artifact_id: str) -> bool:
         """Render again with the current templates: same link, same version. False
         when there is nothing to render from."""
-        meta = self.get(artifact_id)
-        if not self._render_again(meta):
-            return False
-        self._finish(meta)
-        return True
+        return self._render_again(self.get(artifact_id)) is not None
 
-    def _render_again(self, meta: dict) -> bool:
-        artifact_id = meta["id"]
+    def _render_again(self, meta: dict) -> dict | None:
         name = Path(meta.get("source", "")).name
-        d = self.path(artifact_id)
+        d = self.path(meta["id"])
         stored = viewer.safe_name(name) if name else ""
         if meta["kind"] in RAW_KINDS or not stored or not (d / stored).is_file():
-            return False
+            return None
         # Staged with the artifact's other files, so images a document refers to survive.
-        with tempfile.TemporaryDirectory(dir=self.s.store, prefix=".orig-") as tmp:
+        with tempfile.TemporaryDirectory() as tmp:
             stage = Path(tmp) / "src"
-            shutil.copytree(d, stage, ignore=shutil.ignore_patterns(*GENERATED))
+            generated = viewer.RESERVED - {stored}
+            shutil.copytree(d, stage, ignore=lambda _, names: generated.intersection(names))
             if stored != name:
                 (stage / stored).rename(stage / name)
-            meta["kind"] = self._build(stage / name, meta)
-        return True
+            return self._publish(meta, stage / name)
 
-    def _build(self, src: Path, meta: dict) -> str:
-        """Render into a temporary directory, then swap it in. The old version stays
-        beside it until the new one is in place, so a crash cannot lose it."""
-        live = self.path(meta["id"])
-        aside = self.s.store / f".old-{meta['id']}"
-        tmp = Path(tempfile.mkdtemp(dir=self.s.store, prefix=".build-"))
+    def _new_id(self) -> str:
+        while True:
+            new = "".join(secrets.choice(ALPHABET) for _ in range(10))
+            if not (self.s.store / new).exists():
+                return new
+
+    def _publish(self, meta: dict, src: Path | None) -> dict:
+        """Build the whole artifact to the side, then swap it in, so a failure at any
+        point leaves the old version as it was. Without src the current files stay,
+        and only what depends on the title and note is redone."""
+        meta = dict(meta)
+        live, aside = self.path(meta["id"]), self.s.store / f".old-{meta['id']}"
+        # Staged under an id of its own, so the content server can serve it to the PDF
+        # printer. It has no meta.json until the end, so nothing else sees it.
+        stage_id = self._new_id()
+        stage = self.path(stage_id)
+        stage.mkdir()
         try:
-            view = {"title": meta["title"], "note": meta.get("note", ""), "version": meta.get("version", 1)}
-            view["when"] = datetime.now().strftime("%b %-d, %Y")
-            kind = viewer.render(src, tmp, view)
-            if kind in RAW_KINDS:  # an uploaded folder must never bring its own sandbox exemption
-                (tmp / VIEWER_MARK).unlink(missing_ok=True)
-            for name in ("meta.json", FRAME_JSON):  # keep the page working until _finish() rewrites them
-                if (live / name).exists():
-                    shutil.copy2(live / name, tmp / name)
-            for p in tmp.rglob("*"):
+            _write(stage / STAGING, "")
+            if src is None:
+                shutil.copytree(live, stage, dirs_exist_ok=True, ignore=shutil.ignore_patterns("meta.json"))
+            else:
+                view = {
+                    "title": meta["title"],
+                    "note": meta.get("note", ""),
+                    "version": meta.get("version", 1),
+                }
+                view["when"] = datetime.now().strftime("%b %-d, %Y")
+                meta["kind"] = viewer.render(src, stage, view)
+            for p in stage.rglob("*"):
                 p.chmod(0o755 if p.is_dir() else 0o644)
-            tmp.chmod(0o755)
-            if aside.exists():
-                shutil.rmtree(aside)
+            stage.chmod(0o755)
+            if meta["kind"] in RAW_KINDS:  # never exempt from the sandbox
+                (stage / VIEWER_MARK).unlink(missing_ok=True)
+            else:
+                _write(stage / VIEWER_MARK, "")
+            self._card(stage, meta)
+            self._stamp(stage, meta | {"exports": []})  # the printer needs a finished page
+            self._exports(stage, meta, stage_id)
+            self._stamp(stage, meta)
+            frame = {k: meta.get(k) for k in ("title", "kind", "note", "updated")}
+            _write(stage / FRAME_JSON, json.dumps(frame | {"exports": json.loads(exports_json(meta))}))
+            _write(stage / "meta.json", json.dumps(meta, indent=2))
+            shutil.rmtree(aside, ignore_errors=True)
             if live.exists():
                 live.rename(aside)
-            tmp.rename(live)
+            stage.rename(live)
+            (live / STAGING).unlink()  # last, so _recover() can tell a leftover from the real one
         except BaseException:
             if aside.exists() and not live.exists():
                 aside.rename(live)
             raise
         finally:
-            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.rmtree(stage, ignore_errors=True)
             shutil.rmtree(aside, ignore_errors=True)
-        return kind
-
-    def _finish(self, meta: dict) -> None:
-        d = self.path(meta["id"])
-        if meta["kind"] not in RAW_KINDS:
-            _write(d / VIEWER_MARK, "")
-        self._card(d, meta)
-        self._exports(d, meta)
-        self._stamp(d, meta)
-        frame = {k: meta.get(k) for k in ("title", "kind", "note", "updated")}
-        _write(d / FRAME_JSON, json.dumps(frame | {"exports": json.loads(exports_json(meta))}))
-        self._save(meta)
         self.reindex()
+        return meta
 
     # ------------------------------------------------------------------ preview card, tags, exports
 
@@ -362,28 +406,23 @@ class Library:
         """Put the preview tags and scripts in index.html, and the raw-page shims in a
         site's other pages."""
         index = d / "index.html"
-        page = index.read_text(encoding="utf-8", errors="replace")
-        page = re.sub(re.escape(OG_START) + ".*?" + re.escape(OG_END), "", page, flags=re.S)
+        page = _strip(_decode(index.read_bytes()), OG_START, OG_END)
         _write(index, _insert_head(page, self._og(meta)))
         if meta["kind"] != "site":
             return
         for f in [*d.rglob("*.html"), *d.rglob("*.htm")]:
             if f == index or not f.is_file():
                 continue
-            try:
-                page = f.read_text(encoding="utf-8")
-            except (UnicodeDecodeError, OSError):
-                continue
-            page = re.sub(re.escape(SHIM_START) + ".*?" + re.escape(SHIM_END), "", page, flags=re.S)
+            page = _strip(_decode(f.read_bytes()), SHIM_START, SHIM_END)
             block = SHIM_START + RAW_SHIMS + SHIM_END
-            m = re.search(r"<head(\s[^>]*)?>", page, re.I)
+            m = _find_head(page)
             _write(f, page[: m.end()] + block + page[m.end() :] if m else block + page)
 
-    def _exports(self, d: Path, meta: dict) -> None:
+    def _exports(self, d: Path, meta: dict, served_as: str) -> None:
         """What the Export tab offers. A failed export is skipped, never fatal."""
         out, slug = [], file_slug(meta["title"])
         if meta["kind"] == "markdown" and (d / "hermes-export.docx").exists():
-            if self._print_pdf(d, meta["id"]):
+            if self._print_pdf(d, served_as):
                 out.append({"label": "PDF", "file": "hermes-export.pdf", "name": f"{slug}.pdf"})
             out.append({"label": "Word (DOCX)", "file": "hermes-export.docx", "name": f"{slug}.docx"})
         source = Path(meta.get("source", "")).name
@@ -461,11 +500,11 @@ class Library:
             stats, items = self._stats(), []
             for d in self.s.store.iterdir():
                 if not ID_RE.fullmatch(d.name):
-                    continue  # .build-* and .old-* during an update
+                    continue
                 try:
                     meta = self.get(d.name)
-                except (NotFound, ValueError):
-                    continue
+                except NotFound:
+                    continue  # being built, or damaged: it must not break the others
                 until = self.public_until(d.name)
                 item = {k: v for k, v in meta.items() if k not in ("source", "exports")}
                 item |= {"public": until != 0, "expires": until or None, "url": self.url(d.name)}
@@ -476,6 +515,6 @@ class Library:
                         "last": st.get("last"),
                     }
                 items.append(item)
-            items.sort(key=lambda m: m["updated"], reverse=True)
+            items.sort(key=lambda m: str(m.get("updated")), reverse=True)
             _write(self.s.store / "index.json", json.dumps(items, indent=1))
             return items

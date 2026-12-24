@@ -70,13 +70,16 @@ def call(method: str, path: str, body=None, content_type: str = "application/jso
 
 
 def companions(doc: Path) -> list[Path]:
-    """Files a Markdown document refers to, from its own folder only."""
+    """Media a Markdown document shows, from its own folder only, never hidden files.
+    The service picks from these with the same rule (viewer.image_refs)."""
     base, out = doc.parent.resolve(), []
-    for ref in re.findall(r"""(?:\]\(|src=["'])([^)"'\s#?]+)""", doc.read_text(errors="replace")):
-        if re.match(r"[a-z]+:|/", ref):
+    for ref in re.findall(r"!\[[^\]\n]{0,500}\]\(<?([^)\"'\s#?>]{1,500})", doc.read_text(errors="replace")):
+        path = Path(unquote(ref))
+        if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:|/", ref) or any(x.startswith(".") for x in path.parts):
             continue
-        p = (doc.parent / unquote(ref)).resolve()
-        if p.is_file() and base in p.parents and p != doc.resolve() and p not in out:
+        media = (mimetypes.guess_type(path.name)[0] or "").startswith(("image/", "video/", "audio/"))
+        p = (doc.parent / path).resolve()
+        if media and p.is_file() and base in p.parents and p not in out:
             out.append(p)
     return out
 

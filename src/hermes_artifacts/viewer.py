@@ -62,6 +62,10 @@ RESERVED = {
     "meta.json",
     "og.jpg",
     "apple-touch-icon.png",
+    ".frame.json",
+    ".hermes-viewer",
+    ".staging",
+    "view.jpg",
     "page1.png",
     "poster.jpg",
     "wave.png",
@@ -108,7 +112,8 @@ def run(cmd, **kw):
     """Run a tool. A missing or hung tool is a failed result, not an exception, so
     optional extras (posters, thumbnails, Word export) can never stop a page."""
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=TOOL_TIMEOUT, **kw)
+        env = os.environ | {"MAGICK_CONFIGURE_PATH": str(resources.files(__package__) / "magick")}
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=TOOL_TIMEOUT, env=env, **kw)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(cmd, 124, "", f"{cmd[0]} timed out")
     except OSError as e:
@@ -164,8 +169,19 @@ def shell(meta, kind, body, *, actions="", facts=(), wide=False):
 def safe_name(name):
     """Stored name for an uploaded file: no dotfiles (nginx hides them), no clash with generated files."""
     if name.startswith(".") or name in RESERVED:
-        name = "file-" + name.lstrip(".")
+        name = "file-" + name.lstrip(".")[-200:]
     return name
+
+
+def unwanted(src, reserved):
+    """copytree filter: hidden files, our own names, and symlinks (which could point
+    outside the folder) never come along."""
+
+    def skip(d, names):
+        top = reserved if Path(d) == Path(src) else ()
+        return [n for n in names if n.startswith(".") or n in top or (Path(d) / n).is_symlink()]
+
+    return skip
 
 
 def copy_original(src, dest):
@@ -202,8 +218,9 @@ def with_diagrams(out):
 
 # Viewer pages are exempt from nginx's sandbox (the Share popover needs the real
 # origin), so they carry their own CSP: only OUR inline scripts run, by hash, plus
-# same-origin files (share.js, pele.js). Injected <script>, on* handlers and
-# javascript: URLs are dead even if the sanitizer below ever misses one. Hashes are
+# same-origin files (bridge.js, pele.js). Injected inline <script>, on* handlers and
+# javascript: URLs are dead even if the sanitizer below ever misses one, and Markdown
+# can only bring media files along, never a script this policy would load. Hashes are
 # computed from the templates, so editing JS or PELE needs no manual update.
 def _sha(s):
     return "'sha256-" + base64.b64encode(hashlib.sha256(s.encode()).digest()).decode() + "'"
@@ -250,19 +267,42 @@ def md_html(text):
     return r.stdout
 
 
+MAX_DOCUMENT = 10_000_000  # larger Markdown is shown as plain text
+
+
+def strip_frontmatter(text):
+    """Drop a leading YAML block (Obsidian and friends)."""
+    lines = text.split("\n", 500)
+    if lines[0].rstrip() != "---":
+        return text
+    for n, line in enumerate(lines[1:500], 1):
+        if line.rstrip() in ("---", "..."):
+            return "\n".join(lines[n + 1 :])
+    return text
+
+
+def image_refs(text):
+    """Relative media files a document shows as images. Only these come along: the
+    text may be hostile, so it never gets to pick other files, hidden ones, or
+    anything outside its own folder."""
+    out = []
+    for ref in re.findall(r"!\[[^\]\n]{0,500}\]\(<?([^)\"'\s#?>]{1,500})", text):
+        path = Path(unquote(ref))
+        if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:|/", ref) or any(x.startswith(".") for x in path.parts):
+            continue
+        if path.suffix.lower() in IMAGE | VIDEO | AUDIO and ref not in out:
+            out.append(ref)
+    return out
+
+
 def r_markdown(src, dest, meta, orig=None):
-    text = src.read_text(errors="replace")
-    fm = re.match(r"\A---\s*\n.*?\n(---|\.\.\.)\s*\n", text, re.S)  # Obsidian/YAML frontmatter
-    if fm:
-        text = text[fm.end() :]
+    text = strip_frontmatter(src.read_text(errors="replace"))
     lines = text.lstrip().splitlines()
     if lines and lines[0].startswith("# "):  # title is already the hero H1
         text = "\n".join(lines[1:])
     # bring along relative images/files the markdown references (keeping subpaths)
     base, droot = src.parent.resolve(), dest.resolve()
-    for ref in set(re.findall(r'(?:\]\(|src=["\'])([^)"\'\s#?]+)', text)):
-        if re.match(r"^[a-z]+:|^/", ref):
-            continue
+    for ref in image_refs(text):
         p = (src.parent / unquote(ref)).resolve()
         if not (p.is_file() and base in p.parents):
             continue
@@ -346,16 +386,56 @@ def r_markdown(src, dest, meta, orig=None):
     )
 
 
+MAGIC = [
+    (b"\x89PNG\r\n\x1a\n", "png"),
+    (b"\xff\xd8\xff", "jpeg"),
+    (b"GIF8", "gif"),
+    (b"II*\x00", "tiff"),
+    (b"MM\x00*", "tiff"),
+    (b"BM", "bmp"),
+    (b"\x00\x00\x01\x00", "ico"),
+]
+
+
+def image_coder(src):
+    """The one decoder ImageMagick may use, from the file's own bytes, or None.
+    Left to itself it would also run SVG, PostScript and other script formats."""
+    head = read_head(src, 16)
+    for magic, coder in MAGIC:
+        if head.startswith(magic):
+            return coder
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    if head[4:8] == b"ftyp":
+        if head[8:12] in (b"avif", b"avis"):
+            return "avif"
+        if head[8:12] in (b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"):
+            return "heic"
+    return None
+
+
+def magick(src, tool, *args):
+    """Run convert or identify on an untrusted image."""
+    coder = image_coder(src)
+    if not coder:
+        return subprocess.CompletedProcess([tool], 1, "", "not an image we decode")
+    with tempfile.TemporaryDirectory() as d:
+        image = Path(d) / "image"  # a fixed name: % and [ ] mean something to ImageMagick
+        image.symlink_to(Path(src).resolve())
+        source = f"{coder}:{image}[0]"
+        return run([tool, source, *args] if tool == "convert" else [tool, *args, source])
+
+
 def r_image(src, dest, meta):
     name = copy_original(src, dest)
     show = name
     if src.suffix.lower() in IMAGE_CONVERT:
-        show = safe_name(src.stem + ".view.jpg")
-        r = run(["convert", f"{src}[0]", "-auto-orient", "-quality", "90", str(dest / show)])
-        if r.returncode:
+        show = "view.jpg"
+        r = magick(src, "convert", "-auto-orient", "-quality", "90", str(dest / show))
+        if r.returncode or not (dest / show).exists():
             show = name
     facts = [src.suffix.lstrip(".").upper(), human(src.stat().st_size)]
-    r = run(["identify", "-format", "%w×%h", f"{src}[0]"])
+    r = magick(src, "identify", "-format", "%w×%h")
     if r.returncode == 0 and r.stdout:
         facts.insert(0, r.stdout.strip())
     body = f'<div class="stage" title="Click to zoom"><img src="{U(show)}" alt="{E(meta["title"])}"></div>'
@@ -410,8 +490,14 @@ def r_pdf(src, dest, meta):
     )
 
 
+# Real containers only. Playlist formats can name other files on this machine.
+MEDIA = ["-format_whitelist", "mov,matroska,webm,ogg,mp3,wav,flac,aac"]
+
+
 def probe(src):
-    r = run(["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", str(src)])
+    r = run(
+        ["ffprobe", "-v", "quiet", *MEDIA, "-print_format", "json", "-show_format", "-show_streams", str(src)]
+    )
     try:
         return json.loads(r.stdout)
     except Exception:
@@ -441,6 +527,7 @@ def r_video(src, dest, meta):
             "error",
             "-ss",
             "1",
+            *MEDIA,
             "-i",
             str(src),
             "-frames:v",
@@ -470,6 +557,7 @@ def r_audio(src, dest, meta):
             "-y",
             "-loglevel",
             "error",
+            *MEDIA,
             "-i",
             str(src),
             "-filter_complex",
@@ -501,7 +589,8 @@ def r_data(src, dest, meta):
         os.remove(dest / name)
         return r_code(src, dest, meta, kind="text")
     head, rest = (rows[0], rows[1:]) if rows else ([], [])
-    num = lambda c: bool(re.fullmatch(r"[-+]?[$€£]?[\d,]*\.?\d+%?", c.strip()))  # noqa: E731
+    number = re.compile(r"[-+]?[$€£]?[\d,]*\.?\d+%?")
+    num = lambda c: len(c) <= 40 and bool(number.fullmatch(c.strip()))  # noqa: E731
     th = "".join(f"<th>{E(h)}</th>" for h in head)
     tb = "".join(
         "<tr>" + "".join(f"<td{' class=n' if num(c) else ''}>{E(c)}</td>" for c in r) + "</tr>"
@@ -536,7 +625,9 @@ def r_code(src, dest, meta, text=None, lang=None, kind="code"):
     if kind == "text":
         body = f'<pre class="text"><code>{E(text)}</code></pre>'
     else:
-        lang = re.sub(r"[^A-Za-z0-9_+-]", "", lang or src.suffix.lstrip(".")) or "text"
+        lang = lang or src.suffix.lstrip(".")
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,30}", lang):
+            lang = "text"  # pandoc would not read it as a fence, and render the file as Markdown
         # fence longer than any tilde run in the text, so content can't close it early;
         # raw HTML off as a second guard against injection
         fence = "~" * max(12, max((len(m) for m in re.findall(r"~+", text)), default=0) + 3)
@@ -570,17 +661,8 @@ def r_file(src, dest, meta):
 
 
 def r_gallery(src, dest, meta):
-    def skip(d, names):  # dotfiles, reserved names, and symlinks (could point outside the folder)
-        return [
-            n
-            for n in names
-            if n.startswith(".") or (d == str(src) and n in RESERVED) or (Path(d) / n).is_symlink()
-        ]
-
-    shutil.copytree(src, dest, dirs_exist_ok=True, ignore=skip)
-    files = sorted(
-        p for p in dest.rglob("*") if p.is_file() and not p.name.startswith(("index.html", "og.jpg"))
-    )
+    shutil.copytree(src, dest, dirs_exist_ok=True, ignore=unwanted(src, RESERVED))
+    files = sorted(p for p in dest.rglob("*") if p.is_file() and not p.name.startswith("."))
     tiles, n_img = [], 0
     for p in files:
         rel = p.relative_to(dest).as_posix()
@@ -663,17 +745,24 @@ LANG = {
 }
 
 
-def _symlinks(d, names):
-    return [n for n in names if (Path(d) / n).is_symlink()]
+def pretty_json(text):
+    """Indented JSON, cut off once it is longer than we show anyway."""
+    out, size = [], 0
+    for chunk in json.JSONEncoder(indent=2, ensure_ascii=False).iterencode(json.loads(text)):
+        out.append(chunk)
+        size += len(chunk)
+        if size > MAX_TEXT:
+            break
+    return "".join(out)
 
 
 def render(src: Path, dest: Path, meta: dict) -> str:
     """Write dest/index.html for src. meta: title, note, version, when. Returns kind."""
     dest.mkdir(parents=True, exist_ok=True)
     if src.is_dir():
-        if (src / "index.html").exists():
-            # Symlinks could point outside the folder, so they never come along.
-            shutil.copytree(src, dest, dirs_exist_ok=True, ignore=_symlinks)
+        index = src / "index.html"
+        if index.is_file() and not index.is_symlink():
+            shutil.copytree(src, dest, dirs_exist_ok=True, ignore=unwanted(src, RESERVED - {"index.html"}))
             return "site"
         kind, page = r_gallery(src, dest, meta)
         (dest / "index.html").write_text(page)
@@ -682,7 +771,9 @@ def render(src: Path, dest: Path, meta: dict) -> str:
     if ext in (".html", ".htm"):
         shutil.copy2(src, dest / "index.html")
         return "html"
-    if ext in MD:
+    if ext in MD and src.stat().st_size > MAX_DOCUMENT:
+        kind, page = r_code(src, dest, meta, kind="text")
+    elif ext in MD:
         kind, page = r_markdown(src, dest, meta)
     elif ext in (".mmd", ".mermaid"):
         with tempfile.TemporaryDirectory() as td:
@@ -705,7 +796,7 @@ def render(src: Path, dest: Path, meta: dict) -> str:
         pretty = None
         if src.stat().st_size <= MAX_TEXT:
             try:
-                pretty = json.dumps(json.loads(src.read_text()), indent=2, ensure_ascii=False)
+                pretty = pretty_json(src.read_text())
             except (ValueError, RecursionError):
                 pretty = None  # not valid JSON: show it as it is
         kind, page = r_code(src, dest, meta, text=pretty, lang="json")

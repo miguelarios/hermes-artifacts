@@ -43,7 +43,7 @@ def test_media_kinds(src, tmp_path, make):
     make("ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=d=2:s=64x48:r=5", src / "a.mp4")
     make("ffmpeg", "-y", "-f", "lavfi", "-i", "sine=d=1", src / "a.mp3")
     want = {"a.png": "image", "a.tiff": "image", "a.pdf": "pdf", "a.mp4": "video", "a.mp3": "audio"}
-    extra = {"a.tiff": "a.view.jpg", "a.pdf": "page1.png", "a.mp4": "poster.jpg", "a.mp3": "wave.png"}
+    extra = {"a.tiff": "view.jpg", "a.pdf": "page1.png", "a.mp4": "poster.jpg", "a.mp3": "wave.png"}
     for name, kind in want.items():
         got, page, out = render(src / name, tmp_path / name)
         assert got == kind
