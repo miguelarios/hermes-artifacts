@@ -55,11 +55,14 @@ jobs:
       - run: |
           docker load < images.tgz
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          # A published version never changes. Release a new one instead.
-          for image in "$WEB" "$API"; do
-            if docker manifest inspect "$image:$VERSION" >/dev/null 2>&1; then echo "$image:$VERSION exists"; exit 1; fi
-          done
+          # release.yml only gets here while the version has no tag, so a finished release
+          # is never overwritten and an unfinished one can be run again. GHCR can refuse
+          # the very first push of a new package, then accept the next.
           for image in "$WEB" "$API"; do
             docker tag "$image:ci" "$image:$VERSION"
-            docker push "$image:$VERSION"
+            for try in 1 2 3; do
+              docker push "$image:$VERSION" && break
+              [ "$try" -lt 3 ] || exit 1
+              sleep 20
+            done
           done
