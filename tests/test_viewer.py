@@ -162,3 +162,100 @@ def test_a_missing_pandoc_is_an_error_not_an_empty_page(src, tmp_path, monkeypat
     monkeypatch.setenv("PATH", "")
     with pytest.raises(viewer.RenderError):
         render(src / "a.md", tmp_path)
+
+
+# ---------------------------------------------------------------- folder thumbnails
+
+
+def noisy(make, out, *args, size="1200x900"):
+    """A picture with enough detail to be worth a thumbnail."""
+    make("convert", "-size", size, "plasma:fractal", "-attenuate", "0.5", "+noise", "Gaussian", *args, out)
+
+
+def tiles(page):
+    """[(link, what the tile shows)] of a gallery page."""
+    out = []
+    for link, inner in re.findall(r'<a class="tile panel" href="([^"]+)"[^>]*>(.*?)</a>', page, re.S):
+        shown = re.search(r'srcset="([^"]+)"', inner) or re.search(r'src="([^"]+)"', inner)
+        out.append((unquote(link), unquote(shown[1]) if shown else None))
+    return out
+
+
+def shape(f):
+    r = viewer.run(["identify", "-format", "%m %w %h %[opaque]", f"{f}[0]"])
+    return r.stdout.split()
+
+
+def test_a_folder_shows_small_thumbnails_and_links_the_originals(src, tmp_path, make):
+    (src / "trip").mkdir()
+    noisy(make, src / "trip/a b%20.jpg")
+    noisy(make, src / "z.png")
+    before = {p: p.read_bytes() for p in src.rglob("*") if p.is_file()}
+    _, page, out = render(src, tmp_path)
+    assert tiles(page) == [
+        ("trip/a b%20.jpg", "hermes-thumbs/0.webp"),
+        ("z.png", "hermes-thumbs/1.webp"),
+    ]
+    assert "2 files" in page and "2 images" in page
+    for p, raw in before.items():
+        assert (out / p.relative_to(src)).read_bytes() == raw
+    for n in "01":
+        kind, w, h, _ = shape(out / f"hermes-thumbs/{n}.webp")
+        assert (kind, w, h) == ("WEBP", "720", "540")
+    # Browsers without WebP get the original.
+    assert '<img src="z.png" alt="" loading="lazy"></picture>' in page
+
+
+def test_a_phone_photo_is_turned_the_right_way_up_and_loses_its_metadata(src, tmp_path, make):
+    noisy(make, src / "a.jpg", "-set", "comment", "where I live")
+    raw = (src / "a.jpg").read_bytes()
+    exif = bytes.fromhex("4578696600004d4d002a00000008000101120003000000010006000000000000")
+    (src / "a.jpg").write_bytes(raw[:2] + b"\xff\xe1" + (len(exif) + 2).to_bytes(2, "big") + exif + raw[2:])
+    _, _, out = render(src, tmp_path)
+    assert shape(out / "hermes-thumbs/0.webp")[1:3] == ["540", "720"]
+    thumb = (out / "hermes-thumbs/0.webp").read_bytes()
+    assert b"where I live" not in thumb and b"Exif" not in thumb
+
+
+def test_a_transparent_picture_keeps_its_transparency(src, tmp_path, make):
+    noisy(make, src / "a.png", "-alpha", "set", "-channel", "A", "-evaluate", "set", "40%")
+    _, _, out = render(src, tmp_path)
+    assert shape(out / "hermes-thumbs/0.webp")[3].lower() == "false"
+
+
+def test_animations_small_files_and_other_formats_stay_as_they_are(src, tmp_path, make):
+    noisy(make, src / "one.png", size="1000x800")
+    make("convert", src / "one.png", "(", "+clone", "-negate", ")", src / "moving.gif")
+    make("convert", src / "one.png", "(", "+clone", "-negate", ")", src / "moving.webp")
+    make(
+        "ffmpeg",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "nullsrc=s=300x300,geq=random(1)*255",
+        "-frames:v",
+        "3",
+        "-f",
+        "apng",
+        src / "moving.png",
+    )
+    (src / "one.png").unlink()
+    make("convert", "-size", "40x30", "xc:red", src / "small.jpg")
+    (src / "drawing.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>' + " " * 200_000)
+    assert all(p.stat().st_size > viewer.THUMB_FROM for p in src.iterdir() if p.name != "small.jpg")
+    _, page, out = render(src, tmp_path)
+    assert all(link == shown for link, shown in tiles(page)) and len(tiles(page)) == 5
+    assert not (out / viewer.THUMBS).exists()
+
+
+def test_thumbnails_stop_when_the_time_is_up(src, tmp_path, make, monkeypatch):
+    noisy(make, src / "a.jpg")
+    monkeypatch.setattr(viewer, "THUMBS_BUDGET", -1)
+    assert tiles(render(src, tmp_path)[1]) == [("a.jpg", "a.jpg")]
+
+
+def test_a_folder_still_publishes_without_the_image_tool(src, tmp_path, make, monkeypatch):
+    noisy(make, src / "a.jpg")
+    monkeypatch.setenv("PATH", "")
+    assert tiles(render(src, tmp_path)[1]) == [("a.jpg", "a.jpg")]

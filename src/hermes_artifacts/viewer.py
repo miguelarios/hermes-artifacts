@@ -32,6 +32,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from importlib import resources
 from pathlib import Path
 from urllib.parse import quote, unquote
@@ -109,12 +111,12 @@ def human(n):
         n /= 1024
 
 
-def run(cmd, **kw):
+def run(cmd, timeout=TOOL_TIMEOUT, **kw):
     """Run a tool. A missing or hung tool is a failed result, not an exception, so
     optional extras (posters, thumbnails, Word export) can never stop a page."""
     try:
         env = os.environ | {"MAGICK_CONFIGURE_PATH": str(resources.files(__package__) / "magick")}
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=TOOL_TIMEOUT, env=env, **kw)
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env, **kw)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(cmd, 124, "", f"{cmd[0]} timed out")
     except OSError as e:
@@ -415,8 +417,9 @@ def image_coder(src):
     return None
 
 
-def magick(src, tool, *args):
-    """Run convert or identify on an untrusted image."""
+def magick(src, tool, *args, first=(), prefix=(), **kw):
+    """Run convert or identify on an untrusted image. first goes before the image
+    (settings its decoder reads), prefix before the tool itself."""
     coder = image_coder(src)
     if not coder:
         return subprocess.CompletedProcess([tool], 1, "", "not an image we decode")
@@ -424,7 +427,8 @@ def magick(src, tool, *args):
         image = Path(d) / "image"  # a fixed name: % and [ ] mean something to ImageMagick
         image.symlink_to(Path(src).resolve())
         source = f"{coder}:{image}[0]"
-        return run([tool, source, *args] if tool == "convert" else [tool, *args, source])
+        cmd = [tool, *first, source, *args] if tool == "convert" else [tool, *args, source]
+        return run([*prefix, *cmd], **kw)
 
 
 def r_image(src, dest, meta):
@@ -661,16 +665,88 @@ def r_file(src, dest, meta):
     return "file", shell(meta, "file", body)
 
 
+THUMBS = "hermes-thumbs"  # reserved at the top of a gallery; thumbnails never go deeper
+THUMB_SIZE = 720  # px, the long side: about twice the width of a tile
+THUMB_FROM = 100_000  # bytes; a smaller original is its own thumbnail
+THUMB_TIMEOUT = 20  # seconds, for one picture
+THUMBS_BUDGET = 60  # seconds, for one folder; tiles after that show their original
+# One pool for every build, so several folders at once cannot flood a small machine.
+_thumb_pool = ThreadPoolExecutor(3, thread_name_prefix="thumb")
+
+
+def can_shrink(src):
+    """Whether a still thumbnail can stand in for this picture. Animations play in
+    their tile, so they stay as they are."""
+    if src.suffix.lower() not in IMAGE or src.stat().st_size < THUMB_FROM:
+        return False
+    coder, head = image_coder(src), read_head(src, SNIFF)
+    if coder == "png":
+        return b"acTL" not in head
+    if coder == "webp":
+        return not (head[12:16] == b"VP8X" and head[20] & 2)
+    return coder == "jpeg"
+
+
+def thumbnail(src, out, deadline):
+    """Write a small WebP of src. False when that fails for any reason: the tile then
+    shows the original."""
+    if time.monotonic() > deadline:
+        return False
+    try:
+        r = magick(
+            src,
+            "convert",
+            "-auto-orient",
+            "-thumbnail",  # also drops metadata such as where a photo was taken
+            f"{THUMB_SIZE}x{THUMB_SIZE}>",
+            "-quality",
+            "70",
+            f"webp:{out}",
+            # A tiny file can claim a huge picture, and the JPEG and WebP libraries
+            # allocate outside ImageMagick's limits, so the whole process is capped.
+            prefix=("prlimit", f"--as={640 << 20}"),
+            first=(
+                *("-limit", "thread", "1", "-limit", "memory", "400MiB"),
+                *("-limit", "map", "0", "-limit", "disk", "0"),
+                # JPEGs are read at reduced size, which is most of the speed.
+                *("-define", f"jpeg:size={2 * THUMB_SIZE}x{2 * THUMB_SIZE}"),
+            ),
+            timeout=THUMB_TIMEOUT,
+        )
+        if r.returncode == 0 and 0 < out.stat().st_size < src.stat().st_size:
+            return True
+        log.warning("thumbnail skipped: %s", r.stderr.strip().split("\n")[0][:200])
+        out.unlink(missing_ok=True)
+    except OSError as e:
+        log.warning("thumbnail skipped: %s", e)
+    return False
+
+
+def thumbnails(files, dest):
+    """{original: relative path of its thumbnail}, for the pictures worth one."""
+    big = [p for p in files if can_shrink(p)]
+    if not big:
+        return {}
+    (dest / THUMBS).mkdir()
+    deadline = time.monotonic() + THUMBS_BUDGET
+    names = [f"{THUMBS}/{n}.webp" for n in range(len(big))]
+    made = _thumb_pool.map(lambda p, name: thumbnail(p, dest / name, deadline), big, names)
+    return {p: name for p, name, ok in zip(big, names, made, strict=True) if ok}
+
+
 def r_gallery(src, dest, meta):
-    shutil.copytree(src, dest, dirs_exist_ok=True, ignore=unwanted(src, RESERVED))
+    shutil.copytree(src, dest, dirs_exist_ok=True, ignore=unwanted(src, RESERVED | {THUMBS}))
     files = sorted(p for p in dest.rglob("*") if p.is_file() and not p.name.startswith("."))
-    tiles, n_img = [], 0
+    thumbs, tiles, n_img = thumbnails(files, dest), [], 0
     for p in files:
         rel = p.relative_to(dest).as_posix()
         ext = p.suffix.lower()
         if ext in IMAGE:
             n_img += 1
             th = f'<img src="{U(rel)}" alt="" loading="lazy">'
+            if p in thumbs:  # a browser without WebP falls back to the original
+                source = f'<source type="image/webp" srcset="{U(thumbs[p])}">'
+                th = f"<picture>{source}{th}</picture>"
         else:
             th = f"<b>{E((p.suffix.lstrip('.') or 'FILE').upper()[:5])}</b>"
         tiles.append(

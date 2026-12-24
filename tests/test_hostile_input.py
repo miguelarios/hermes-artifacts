@@ -113,6 +113,76 @@ def test_a_gallery_shows_only_what_was_uploaded(library, src):
     assert "1 files" in page and ".staging" not in page
 
 
+def photo(make, out):
+    make("convert", "-size", "900x700", "plasma:fractal", "-attenuate", "0.5", "+noise", "Gaussian", out)
+
+
+def shown(library, m):
+    return (library.path(m["id"]) / "index.html").read_text()
+
+
+def test_an_upload_cannot_pose_as_our_thumbnails(library, src, make):
+    photo(make, src / "a.jpg")
+    for d in ("hermes-thumbs", "sub/hermes-thumbs"):
+        (src / d).mkdir(parents=True)
+        (src / d / "0.webp").write_text("planted")
+    m = library.create(src, "G")
+    d = library.path(m["id"])
+    assert (d / "hermes-thumbs/0.webp").read_bytes()[8:12] == b"WEBP"  # ours, not theirs
+    # Deeper down the name means nothing, so that file is an ordinary one.
+    assert (d / "sub/hermes-thumbs/0.webp").read_text() == "planted"
+    assert "2 files" in shown(library, m) and 'href="hermes-thumbs/' not in shown(library, m)
+
+
+def test_a_file_named_like_the_thumbnail_folder_does_not_stop_a_publish(library, src, make):
+    photo(make, src / "a.jpg")
+    (src / "hermes-thumbs").write_text("x")
+    m = library.create(src, "G")
+    assert "hermes-thumbs/0.webp" in names(library, m) and "1 files" in shown(library, m)
+
+
+def test_pictures_that_are_not_what_they_say_get_no_thumbnail(library, src, tmp_path, make):
+    photo(make, tmp_path / "private.jpg")
+    pad = " " * 200_000
+    (src / "a.jpg").write_text(
+        f'<svg xmlns="http://www.w3.org/2000/svg"><image href="{tmp_path}/private.jpg"/></svg>{pad}'
+    )
+    (src / "b.png").write_text(f"%!PS\n({tmp_path}/written) (w) file closefile\nshowpage\n{pad}")
+    (src / "c.jpg").write_bytes(b"\xff\xd8\xff" + os.urandom(200_000))  # broken
+    (src / "d.webp").write_bytes(b"RIFF\0\0\0\0WEBPVP8X" + b"\0" * 200_000)  # broken
+    (src / "e.jpg").symlink_to(tmp_path / "private.jpg")
+    m = library.create(src, "G")
+    page = shown(library, m)
+    assert "4 files" in page and "<source" not in page and 'src="c.jpg"' in page
+    assert not any(n.endswith("0.webp") for n in names(library, m))
+    assert not (tmp_path / "written").exists()
+
+
+def test_a_small_file_with_a_huge_picture_is_refused_quickly(library, src, make):
+    make("convert", "-size", "12000x12000", "xc:red", "-define", "webp:lossless=true", src / "a.webp")
+    make("convert", "-size", "16000x16000", "xc:red", "-interlace", "JPEG", "-quality", "50", src / "b.jpg")
+    make("convert", "-size", "12000x12000", "xc:red", "-define", "png:bit-depth=1", src / "c.png")
+    for f in src.iterdir():  # past the size below which nothing is decoded
+        f.write_bytes(f.read_bytes() + b"\0" * viewer.THUMB_FROM)
+    start = time.monotonic()
+    m = library.create(src, "G")
+    assert time.monotonic() - start < 8
+    assert "3 files" in shown(library, m) and "<source" not in shown(library, m)
+
+
+def test_thumbnails_survive_a_rename_and_follow_an_update(library, src, make):
+    photo(make, src / "a.jpg")
+    m = library.create(src, "G")
+    first = names(library, m)
+    assert "hermes-thumbs/0.webp" in first
+    library.rename(m["id"], "New title")
+    assert names(library, m) == first
+    (src / "a.jpg").unlink()
+    (src / "b.txt").write_text("x")
+    library.update(m["id"], src)
+    assert not any("hermes-thumbs" in n for n in names(library, m))
+
+
 # ---------------------------------------------------------------- code and stalling input
 
 

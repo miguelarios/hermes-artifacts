@@ -123,6 +123,7 @@ video{display:block;width:100%;max-height:80vh;border-radius:14px;background:#00
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px}
 .tile{display:block;text-decoration:none;color:var(--fg);overflow:hidden}
 .tile .th{aspect-ratio:4/3;display:grid;place-items:center;background:var(--card2);overflow:hidden}
+.tile .th picture{display:contents}
 .tile .th img{width:100%;height:100%;object-fit:cover}
 .tile .th b{color:var(--acc);font-size:13px;letter-spacing:.06em}
 .tile .nm{padding:9px 11px;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}

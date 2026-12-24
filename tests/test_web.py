@@ -331,6 +331,20 @@ def test_only_the_page_we_generate_escapes_the_sandbox(site):
 # ---------------------------------------------------------------- caching, downloads, logs
 
 
+def test_folder_thumbnails_need_the_same_link_as_the_originals(site, tmp_path):
+    photo = ["convert", "-size", "900x700", "plasma:fractal", "+noise", "Gaussian", str(tmp_path / "a.jpg")]
+    subprocess.run(photo, check=True)
+    i = site.library.create(tmp_path, "Folder")["id"]
+    link = site.link(i, INTERNAL)
+    assert 'srcset="hermes-thumbs/0.webp"' in site.content(link).text
+    thumb, original = site.content(link + "hermes-thumbs/0.webp"), site.content(link + "a.jpg")
+    assert (thumb.status, thumb.headers["content-type"]) == (200, "image/webp")
+    assert thumb.headers["cache-control"] == original.headers["cache-control"]
+    assert int(thumb.headers["content-length"]) < int(original.headers["content-length"])
+    assert site.content(f"/{i}/hermes-thumbs/0.webp").status == 404
+    assert site.get(f"/a/{i}/hermes-thumbs/0.webp", VISITOR).status == 404
+
+
 def test_a_304_carries_no_policy(site):
     link = site.link(site.raw, OWNER)
     since = site.content(link).headers["last-modified"]
