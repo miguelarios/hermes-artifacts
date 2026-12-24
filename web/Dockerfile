@@ -1,4 +1,10 @@
 FROM nginxinc/nginx-unprivileged:1.31-alpine
+# The base image is labeled as nginx, and GHCR refuses a push labeled with another repo.
+LABEL org.opencontainers.image.source=https://github.com/miguelarios/hermes-artifacts \
+      org.opencontainers.image.url=https://github.com/miguelarios/hermes-artifacts \
+      org.opencontainers.image.title=hermes-artifacts-web \
+      org.opencontainers.image.description="Serves artifact pages, private unless shared" \
+      org.opencontainers.image.licenses=MIT
 COPY nginx.conf /etc/nginx/nginx.conf
 COPY templates /srv/templates
 COPY ui /srv/ui

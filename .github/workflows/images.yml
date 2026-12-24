@@ -22,8 +22,12 @@ jobs:
       VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v5
-      - run: docker build -t "$WEB:ci" web
-      - run: docker build -t "$API:ci" .
+      - run: |
+          labels=(--label "org.opencontainers.image.version=${VERSION:-dev}"
+                  --label "org.opencontainers.image.revision=$GITHUB_SHA"
+                  --label "org.opencontainers.image.created=$(date -u +%FT%TZ)")
+          docker build "${labels[@]}" -t "$WEB:ci" web
+          docker build "${labels[@]}" -t "$API:ci" .
       - run: scripts/smoke.sh
       # Only the images that just passed the smoke test are pushed.
       - name: Save images
