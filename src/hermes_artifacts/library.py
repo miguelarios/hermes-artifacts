@@ -450,7 +450,6 @@ class Library:
         except (OSError, ValueError) as e:
             log.warning("PDF export skipped: %s", e)
             return False
-        diagrams = '<pre class="mermaid">' in (d / "index.html").read_text(encoding="utf-8")
         # The page may only load from the content server. Everything else, loopback
         # included, goes to a dead proxy.
         with tempfile.TemporaryDirectory(prefix="chrome-") as profile:
@@ -458,8 +457,6 @@ class Library:
                 [
                     self.s.pdf_browser,
                     *([] if self.s.pdf_browser_sandbox else ["--no-sandbox"]),
-                    # Only diagrams need scripts, so other documents print without any.
-                    *([] if diagrams else ["--blink-settings=scriptEnabled=false"]),
                     "--disable-gpu",
                     f"--user-data-dir={profile}",
                     "--no-first-run",

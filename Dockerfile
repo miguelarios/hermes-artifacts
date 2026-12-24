@@ -15,9 +15,9 @@ RUN UV_PROJECT_ENVIRONMENT=/opt/venv UV_PYTHON=/usr/local/bin/python3 \
 RUN useradd --uid 1000 --create-home app && install -d -o app -g app /data
 USER app
 # Chromium's own sandbox needs privileges this container should not have. It only prints
-# our viewer pages, without scripts unless there is a diagram, and with other addresses
-# blocked. An exploit in a document would still get this container's access to the data,
-# as it would through any of the other render tools.
+# our viewer pages, whose policy allows no script but ours, with other addresses blocked.
+# (Turning scripts off entirely breaks printing.) An exploit in a document would still
+# get this container's access to the data, as through any of the other render tools.
 ENV PATH=/opt/venv/bin:$PATH HOME=/tmp PYTHONUNBUFFERED=1 DATA_DIR=/data \
     PDF_BROWSER=chromium-headless-shell PDF_BROWSER_SANDBOX=off
 EXPOSE 8000
