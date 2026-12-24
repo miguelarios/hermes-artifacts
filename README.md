@@ -15,7 +15,8 @@ until you choose to share it.
 
 ## Development
 
-Needs [uv](https://docs.astral.sh/uv/) and Python 3.12 or newer.
+Needs [uv](https://docs.astral.sh/uv/), Python 3.12 or newer, and the render tools: pandoc, ImageMagick,
+ffmpeg, poppler-utils and the Lato font.
 
 ```bash
 uv sync

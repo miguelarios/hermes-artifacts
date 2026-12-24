@@ -20,6 +20,10 @@ jobs:
       UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@v5
+      - name: Install the render tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends pandoc imagemagick ffmpeg poppler-utils fonts-lato ghostscript
       - run: pipx install uv
       - run: uv sync --locked
       - run: uv run ruff check .

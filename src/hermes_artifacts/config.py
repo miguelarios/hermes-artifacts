@@ -25,6 +25,8 @@ class Settings:
     internal_cidrs: tuple[IPNetwork, ...]
     data_dir: Path
     brand_dir: Path | None
+    print_origin: str | None = None  # where the PDF browser reaches the content server
+    pdf_browser: str = "chrome-headless-shell"
 
     @property
     def store(self) -> Path:
@@ -85,6 +87,7 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
     if not data.is_absolute():
         raise ConfigError("DATA_DIR must be an absolute path")
     brand = env.get("BRAND_DIR", "").strip()
+    printer = env.get("PRINT_ORIGIN", "").strip()
     return Settings(
         app_origin=app,
         content_origin=content,
@@ -92,4 +95,6 @@ def load(env: Mapping[str, str] | None = None) -> Settings:
         internal_cidrs=cidrs,
         data_dir=data,
         brand_dir=Path(brand) if brand else None,
+        print_origin=_origin("PRINT_ORIGIN", printer) if printer else None,
+        pdf_browser=env.get("PDF_BROWSER", "").strip() or "chrome-headless-shell",
     )
