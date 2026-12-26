@@ -46,6 +46,7 @@ services:
       CONTENT_ORIGIN:
       OWNER_LOGIN:
       INTERNAL_CIDRS:
+      API_ORIGIN: ${API_ORIGIN:-http://127.0.0.1:8092}
       API_HOSTS: ${API_HOSTS:-}
       PRINT_ORIGIN: http://content:8080
       BRAND_DIR: /brand

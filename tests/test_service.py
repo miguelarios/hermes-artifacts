@@ -19,7 +19,7 @@ import uvicorn
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
-from hermes_artifacts import stats, viewer
+from hermes_artifacts import publishing, stats, uploads, viewer
 from hermes_artifacts.library import Library
 from hermes_artifacts.service import create_app
 from hermes_artifacts.tokens import Tokens
@@ -90,6 +90,8 @@ class Service:
 
 @pytest.fixture
 def svc(library):
+    library.s.token_key.parent.mkdir(parents=True, exist_ok=True)
+    library.s.token_key.write_text("k" * 43)
     s = Service(library)
     yield s
     s.server.should_exit = True
@@ -155,7 +157,12 @@ def test_a_real_client_can_do_the_whole_job(svc):
     assert svc.tool("set_visibility", id=a["id"], public=False)["public"] is False
     assert svc.tool("delete", id=a["id"])["deleted"]
     assert svc.tool("get", id=a["id"])[0] == "error"
-    assert set(svc.tools) == {"publish", "update", "set_visibility", "search", "get", "delete"}
+    assert set(svc.tools) == {"publish", "update", "rename", "request_upload"} | {
+        "set_visibility",
+        "search",
+        "get",
+        "delete",
+    }
 
 
 def test_publish_has_no_way_to_go_public(svc):
@@ -179,6 +186,14 @@ def test_bad_calls_are_errors_and_leave_nothing_behind(svc, name, args):
     kind, text = svc.tool(name, **args)
     assert kind == "error" and str(svc.lib.s.data_dir) not in text
     assert svc.lib.reindex() == []
+
+
+def test_a_refused_call_says_why(svc):
+    i = svc.tool("publish", title="T", content="x")["id"]
+    assert "no artifact" in svc.tool("get", id="zzzzzzzzzz")[1]
+    assert "already passed" in svc.tool("set_visibility", id=i, public=True, expires="2001-01-01")[1]
+    assert "title is required" in svc.tool("request_upload")[1]
+    assert "unusable file name" in svc.tool("request_upload", title="T", main="../x")[1]
 
 
 @pytest.mark.parametrize("expires", ["yesterday", "2001-01-01", "0h", "99999w", "-1d"])
@@ -385,3 +400,243 @@ def test_stats_tidy_only_expired_flags(library, src):
         (library.s.flags / i).write_text(text)
     stats.collect(library, "")
     assert sorted(p.name for p in library.s.flags.iterdir()) == sorted([ids[0], ids[2]])
+
+
+# ---------------------------------------------------------------- files over MCP
+
+
+def send(url, *files):
+    """What an agent does with an upload link: one request, no token."""
+    r = httpx2.post(url, files=[("files", f) for f in files], timeout=60)
+    return r.status_code, r.json()
+
+
+def link(svc, **args):
+    got = svc.tool("request_upload", **args)
+    assert got["url"].startswith("http://127.0.0.1:8092/upload/")
+    return got["url"].replace("http://127.0.0.1:8092", svc.url)
+
+
+@pytest.mark.parametrize(
+    "name,cmd,kind",
+    [
+        ("a.jpg", ["convert", "-size", "40x30", "xc:red"], "image"),
+        ("a.tiff", ["convert", "-size", "40x30", "xc:red"], "image"),
+        ("a.pdf", ["convert", "-size", "40x30", "xc:red"], "pdf"),
+        ("a.mp4", ["ffmpeg", "-f", "lavfi", "-i", "testsrc=d=1:s=64x48:r=5"], "video"),
+        ("a.mp3", ["ffmpeg", "-f", "lavfi", "-i", "sine=d=1"], "audio"),
+        ("a.py", None, "code"),
+        ("a.zip", None, "file"),
+    ],
+)
+def test_every_kind_of_file_can_be_sent(svc, src, make, name, cmd, kind):
+    make(*cmd, src / name) if cmd else (src / name).write_bytes(b"print(1)" if name == "a.py" else b"PK\0\1")
+    status, m = send(link(svc, title="F", note="n"), (name, (src / name).read_bytes()))
+    assert status == 200 and (m["kind"], m["title"], m["note"], m["public"]) == (kind, "F", "n", False)
+    [file] = [x for x in svc.tool("get", id=m["id"])["downloads"] if x["name"] == name]
+    assert file["url"].startswith("https://content.example.net/t/") and file["url"].endswith(
+        f"/{name}?dl=1&name={name}"
+    )
+
+
+def test_folders_sites_and_documents_with_pictures(svc, src, make):
+    make("convert", "-size", "40x30", "xc:red", src / "p.png")
+    png = (src / "p.png").read_bytes()
+    m = send(link(svc, title="Trip"), ("day 1/a.png", png), ("b.png", png))[1]
+    assert m["kind"] == "gallery"
+    names = [x["name"] for x in svc.tool("get", id=m["id"])["downloads"]]
+    assert names == ["b.png", "day 1/a.png"]
+    assert "/day%201/a.png?dl=1&name=a.png" in svc.tool("get", id=m["id"])["downloads"][1]["url"]
+    assert send(link(svc, title="One", folder=True), ("a.png", png))[1]["kind"] == "gallery"
+    assert send(link(svc, title="Site"), ("index.html", b"<p>x"), ("s.css", b"p{}"))[1]["kind"] == "site"
+    url = link(svc, title="Doc", main="d.md")
+    m = send(url, ("d.md", b"![x](img/p.png)"), ("img/p.png", png))[1]
+    stored = svc.lib.path(m["id"]) / "img/p.png"
+    assert m["kind"] == "markdown" and stored.read_bytes() == png
+    assert "img/p.png" in [x["name"] for x in svc.tool("get", id=m["id"])["downloads"]]
+    svc.tool("update", id=m["id"], content="fixed ![x](img/p.png) ![y](../../secret/token.key.png)")
+    assert stored.read_bytes() == png
+    svc.tool("update", id=m["id"], content="no picture now")
+    assert not stored.exists()
+
+
+def test_an_upload_link_can_replace_files_and_keeps_visibility(svc):
+    i = svc.tool("publish", title="T", content="x")["id"]
+    svc.tool("set_visibility", id=i, public=True)
+    m = send(link(svc, id=i), ("b.csv", b"a,b\n1,2"))[1]
+    assert (m["id"], m["version"], m["title"], m["kind"], m["public"]) == (i, 2, "T", "data", True)
+
+
+def test_an_upload_link_works_once(svc):
+    url = link(svc, title="T")
+    first = send(url, ("a.txt", b"one"))
+    again = send(url, ("a.txt", b"two"))  # a lost reply can be asked for again
+    assert again == (200, first[1] | {"already_used": True}) and "already_used" not in first[1]
+    assert len(svc.lib.reindex()) == 1 and svc.tool("get", id=first[1]["id"])["content"] == "one"
+
+
+def test_two_uploads_at_once_make_one_artifact(svc):
+    url = link(svc, title="T")
+    with ThreadPoolExecutor(6) as pool:
+        got = list(pool.map(lambda n: send(url, ("a.txt", f"{n}".encode())), range(6)))
+    assert {s for s, _ in got} <= {200, 409} and len(svc.lib.reindex()) == 1
+
+
+def test_a_failed_upload_can_be_tried_again(svc):
+    url = link(svc, title="T", main="d.md")
+    assert send(url, ("other.txt", b"x"))[0] == 400
+    assert send(url, ("../d.md", b"x"))[0] == 400
+    assert svc.lib.reindex() == []
+    assert send(url, ("d.md", b"x"))[0] == 200
+
+
+def test_upload_links_open_nothing_else(svc, monkeypatch, caplog):
+    i = svc.tool("publish", title="T", content="x")["id"]
+    with caplog.at_level("INFO"):
+        url = link(svc, title="New")
+        secret = url.rsplit("/", 1)[1]
+        for path in (
+            "/api/artifacts",
+            f"/api/artifacts/{i}",
+            "/mcp",
+            f"/upload/{secret}/x",
+            f"//upload/{secret}",
+        ):
+            assert svc.http("GET", path, token=secret)[0] == 401, path
+        for path in (f"/upload/{secret[:-1]}", f"/upload/{secret}A", "/upload/", "/upload"):
+            assert svc.http("POST", path, b"", token="")[0] == 401, path
+        assert svc.http("POST", "/upload/" + "A" * 43, b"", token="")[0] == 404
+        assert svc.http("GET", f"/upload/{secret}", token="")[0] == 404
+        for path in (f"/upload/{secret}/", f"//upload/{secret}", "/upload/x"):  # with a good token
+            r = httpx2.post(
+                svc.url + path, headers={"Authorization": f"Bearer {svc.token}"}, files={"files": b"x"}
+            )
+            assert r.status_code in (307, 404), path
+        assert send(url, ("a.txt", b"x"))[0] == 200
+    ours = [r.getMessage() for r in caplog.records if not r.name.startswith("httpx")]  # the test's client
+    assert not any(secret in x for x in ours) and "tester upload link" in ours
+
+
+def test_upload_links_end(svc, monkeypatch):
+    orphan = link(svc, title="T")
+    svc.tokens.remove("tester")
+    assert send(orphan, ("a.txt", b"x"))[0] == 404  # its agent is gone
+    svc.token = svc.tokens.add("tester")
+    assert send(orphan, ("a.txt", b"x"))[0] == 404  # a new token does not bring it back
+    late = link(svc, title="T")
+    now = time.time()
+    monkeypatch.setattr(uploads.time, "time", lambda: now + uploads.LIFETIME + 1)
+    assert send(late, ("a.txt", b"x"))[0] == 404
+    assert svc.lib.reindex() == []
+
+
+def test_a_slow_upload_that_started_in_time_still_counts(svc, monkeypatch):
+    path = link(svc, title="T").removeprefix(svc.url)
+    body = b'--b\r\nContent-Disposition: form-data; name="files"; filename="a.txt"\r\n\r\nslow\r\n--b--\r\n'
+    head = f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Type: multipart/form-data; boundary=b\r\n"
+    with socket.create_connection(("127.0.0.1", svc.port), timeout=30) as c:
+        c.sendall(f"{head}Content-Length: {len(body)}\r\n\r\n".encode() + body[:20])
+        time.sleep(0.3)
+        now = time.time()
+        monkeypatch.setattr(uploads.time, "time", lambda: now + uploads.LIFETIME + 1)
+        c.sendall(body[20:])
+        assert b" 200 " in c.recv(200)
+    assert len(svc.lib.reindex()) == 1
+
+
+def test_an_agent_cannot_pile_up_upload_links(svc, monkeypatch):
+    monkeypatch.setattr(uploads, "MAX_OPEN", 2)
+    link(svc, title="T")
+    link(svc, title="T")
+    assert svc.tool("request_upload", title="T")[0] == "error"
+
+
+def test_an_oversized_upload_to_a_link_is_refused_unread(library):
+    small = Service(Library(dataclasses.replace(library.s, max_upload=1000)))
+    try:
+        path = link(small, title="T").removeprefix(small.url)
+        with socket.create_connection(("127.0.0.1", small.port), timeout=10) as c:
+            c.sendall(f"POST {path} HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999\r\n\r\n".encode())
+            assert b" 413 " in c.recv(200)
+        assert send(small.url + path, ("a.txt", b"x"))[0] == 200
+    finally:
+        small.server.should_exit = True
+        small.thread.join()
+
+
+@pytest.mark.parametrize(
+    "args", [{}, {"title": " "}, {"id": "zzzzzzzzzz"}, {"title": "T", "main": "../x"}, {"title": "a\0"}]
+)
+def test_a_bad_upload_request_gives_no_link(svc, args):
+    assert svc.tool("request_upload", **args)[0] == "error"
+
+
+def test_code_is_named_and_updates_keep_what_an_artifact_is(svc):
+    a = svc.tool("publish", title="S", content="print(1)", filename="s.py")
+    assert a["kind"] == "code"
+    b = svc.tool("update", id=a["id"], content="print(2)")
+    assert (b["kind"], b["version"]) == ("code", 2)
+    assert svc.tool("get", id=a["id"])["downloads"][0]["name"] == "s.py"
+    assert svc.tool("update", id=a["id"], content="# x", kind="markdown")["kind"] == "markdown"
+    h = svc.tool("publish", title="H", content="<p>1", kind="html")["id"]
+    assert svc.tool("update", id=h, content="<p>2")["kind"] == "html"
+
+
+@pytest.mark.parametrize(
+    "name", ["../a.py", "a/b.py", ".env", "", "a.pdf", "a.docx", "a.PNG", "a.mp4", "a\n.py"]
+)
+def test_unusable_file_names_are_refused(svc, name):
+    assert svc.tool("publish", title="T", content="x", filename=name)[0] == "error"
+    assert svc.lib.reindex() == []
+
+
+def test_rename_changes_only_the_words(svc):
+    a = svc.tool("publish", title="Old", content="# x", note="n")
+    b = svc.tool("rename", id=a["id"], title="New")
+    assert (b["title"], b["note"], b["url"], b["version"]) == ("New", "n", a["url"], 1)
+    assert svc.tool("get", id=a["id"])["content"] == "# x"
+
+
+def test_details_still_come_without_download_links(svc):
+    i = svc.tool("publish", title="T", content="x")["id"]
+    svc.lib.s.token_key.unlink()
+    got = svc.tool("get", id=i)
+    assert got["content"] == "x" and got["downloads"] == []
+
+
+def test_new_text_never_replaces_files_by_accident(svc, src, make):
+    make("convert", "-size", "40x30", "xc:red", src / "p.png")
+    png = ("p.png", (src / "p.png").read_bytes())
+    for files in (
+        [("index.html", b"<p>x"), ("s.css", b"p{}")],
+        [png, ("q.png", png[1])],
+        [png],
+        [("latin.csv", "a,b\n\u00e9,1".encode("latin-1"))],
+    ):
+        m = send(link(svc, title="T"), *files)[1]
+        kind, text = svc.tool("update", id=m["id"], content="new")
+        assert kind == "error" and "request_upload" in text, m["kind"]
+        assert svc.tool("get", id=m["id"])["version"] == 1
+        assert svc.tool("update", id=m["id"], content="new", kind="markdown")["kind"] == "markdown"
+
+
+def test_a_file_with_a_hidden_name_can_be_updated(svc):
+    m = send(link(svc, title="T"), (".gitignore", b"one"))[1]
+    assert svc.tool("update", id=m["id"], content="two")["version"] == 2
+
+
+def test_renaming_a_folder_changes_its_page_and_keeps_its_files(svc, src, make):
+    make("convert", "-size", "40x30", "xc:red", src / "p.png")
+    png = (src / "p.png").read_bytes()
+    m = send(link(svc, title="Before"), ("a.png", png), ("in/og.jpg", png))[1]
+    svc.tool("rename", id=m["id"], title="After")
+    d = svc.lib.path(m["id"])
+    assert "Before" not in (d / "index.html").read_text() and "After" in (d / "index.html").read_text()
+    assert (d / "a.png").read_bytes() == png and (d / "in/og.jpg").read_bytes() == png
+
+
+def test_a_long_download_list_says_what_is_missing(svc, src, make, monkeypatch):
+    monkeypatch.setattr(publishing, "MAX_DOWNLOADS", 2)
+    m = send(link(svc, title="T"), *[(f"{n}.txt", b"x") for n in range(5)])[1]
+    got = svc.tool("get", id=m["id"])
+    assert len(got["downloads"]) == 2 and got["downloads_left_out"] == 3

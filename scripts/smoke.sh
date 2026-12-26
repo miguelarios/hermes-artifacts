@@ -16,6 +16,7 @@ RUN_AS=$(id -u):$(id -g)
 APP_LISTEN=127.0.0.1:18090
 CONTENT_LISTEN=127.0.0.1:18091
 API_LISTEN=127.0.0.1:18092
+API_ORIGIN=http://127.0.0.1:18092
 EOF
 dc up -d --wait app content # links must not need the API, not even at startup
 dc up -d --wait
@@ -39,6 +40,16 @@ expect "public for visitors" "$(code "${visitor[@]}" "http://127.0.0.1:18090/a/$
 link=$(curl -s "${visitor[@]}" "http://127.0.0.1:18090/a/$id/" | grep -o '/t/[^"?]*' | head -1)
 expect "content link" "$(code "http://127.0.0.1:18091$link")" 200
 expect "API without a token" "$(code http://127.0.0.1:18092/api/artifacts)" 401
+mcp() { # one MCP tool call, printing the tool's own answer
+  curl -s http://127.0.0.1:18092/mcp -H "Authorization: Bearer $ARTIFACTS_TOKEN" -H 'Content-Type: application/json' \
+    -H 'Accept: application/json, text/event-stream' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$1\",\"arguments\":$2}}" |
+    python3 -c 'import json, sys; print(json.load(sys.stdin)["result"]["content"][0]["text"])'
+}
+field() { python3 -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"; }
+upload=$(mcp request_upload '{"title":"Photo"}' | field url)
+sent=$(curl -sS --fail-with-body -F "files=@$repo/web/brand/hermes.png" "$upload" | field kind)
+expect "a picture through an upload link" "$sent" image
 dc stop api >/dev/null 2>&1
 expect "links work while the API is down" "$(code "${visitor[@]}" "http://127.0.0.1:18090/a/$id/")" 200
 expect "each container is unprivileged" "$(dc exec -T app id -u)" "$(id -u)"

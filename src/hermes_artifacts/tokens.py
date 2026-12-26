@@ -42,6 +42,10 @@ class Tokens:
         self._save(data)
         return found
 
+    def key(self, agent: str) -> str | None:
+        """Changes whenever the agent gets a new token, and is gone when it has none."""
+        return self._load().get(agent)
+
     def names(self) -> list[str]:
         return sorted(self._load())
 
