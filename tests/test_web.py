@@ -15,6 +15,7 @@ import pytest
 
 from hermes_artifacts.config import load
 from hermes_artifacts.library import Library
+from hermes_artifacts.stats import parse_view
 
 IMAGE = "hermes-artifacts-web:test"
 APP, CONTENT = "https://artifacts.example.com:10000", "https://content.example.net"
@@ -275,11 +276,39 @@ def test_nothing_else_is_on_the_content_origin(site):
     assert site.content("/__hermes/pele.js").status == 200
 
 
+@pytest.mark.parametrize("scope, ttl, step", [("i", 3600, 900), ("p", 86400, 21600)])
+def test_views_share_a_link_that_never_lives_longer(site, scope, ttl, step):
+    """The same link for a while, so a browser can reuse what it already downloaded."""
+    i, who = (site.private, INTERNAL) if scope == "i" else (site.public, VISITOR)
+    links = []
+    for _ in range(3):
+        before = int(time.time())
+        links.append(site.link(i, who))
+        exp = int(links[-1].split("/")[2])
+        assert links[-1].split("/")[3] == scope and exp % step == 0
+        assert before + ttl - step < exp <= int(time.time()) + ttl
+        time.sleep(1.1)
+    assert len(set(links)) <= 2  # one, unless a step ended just now
+    assert site.content(links[-1]).status == 200
+
+
 def test_going_private_ends_existing_links(site):
     link = site.link(site.public, VISITOR)
     assert site.content(link).status == 200
     site.library.set_visibility(site.public, False)
     assert site.content(link).status == 404
+
+
+def test_going_private_ends_links_a_browser_has_cached(site):
+    link = site.link(site.public, VISITOR)
+    for path in (link, link + "a.md"):
+        cached = {"If-None-Match": site.content(path).headers["etag"]}
+        assert site.content(path, headers=cached).status == 304
+        site.library.set_visibility(site.public, False)
+        gone = site.content(path, headers=cached)
+        missing = site.content(token(int(time.time()) + 600, "p", "z" * 10), headers=cached)
+        assert (gone.status, gone.text) == (missing.status, missing.text) == (404, gone.text)
+        site.library.set_visibility(site.public, True)
 
 
 def test_expiry_applies_everywhere(site):
@@ -338,6 +367,15 @@ def test_a_304_carries_no_policy(site):
     assert r.status == 304 and "content-security-policy" not in r.headers
 
 
+def test_an_update_shows_at_once_on_the_same_link(site, tmp_path):
+    link = site.link(site.public, VISITOR)
+    old = site.content(link)
+    (tmp_path / "a.md").write_text("# T\n\nsecond version")
+    site.library.update(site.public, tmp_path / "a.md")
+    new = site.content(link, headers={"If-None-Match": old.headers["etag"]})
+    assert new.status == 200 and "second version" in new.text and "second version" not in old.text
+
+
 def test_download_names(site):
     f = site.link(site.public, VISITOR) + "hermes-export.docx"
     assert "content-disposition" not in site.content(f).headers
@@ -347,6 +385,16 @@ def test_download_names(site):
         .endswith("filename*=UTF-8''My-Doc.docx")
     )
     assert site.content(f + "?dl=1&name=a%22%0d%0aX:1").headers["content-disposition"] == "attachment"
+
+
+def test_a_view_answered_from_the_browser_cache_still_counts(site):
+    link, seen = site.link(site.public, VISITOR), {"X-Forwarded-For": "198.51.100.9"}
+    etag = site.content(link).headers["etag"]
+    assert site.content(link + "?v=p", headers=seen | {"If-None-Match": etag}).status == 304
+    time.sleep(0.3)
+    lines = docker("logs", site.names["content"]).stdout.splitlines()
+    views = [v for x in lines if '" v=p vid=' in x and (v := parse_view(x))]
+    assert views and views[-1][1:3] == (site.public, "p")
 
 
 def test_logs_never_hold_a_signature_or_visitor_address(site):

@@ -23,7 +23,7 @@
 // loads from that log; link-preview bots never load the iframe.
 //
 // Token path: /t/<exp>/<scope>/<sig>/<id>/<file...>
-//   exp   unix seconds, 10 digits
+//   exp   unix seconds, 10 digits, rounded down to a STEP (see below)
 //   scope p (public: flag existed when signed) | i (internal: tailnet viewer)
 //   sig   HMAC-SHA256(key, "v1.<exp>.<scope>.<id>"), base64url, 43 chars
 // The token sits in the PATH (not a query string) so relative sub-resources
@@ -36,6 +36,10 @@ const CONTENT = '@CONTENT_ORIGIN@';
 const APP = '@APP_ORIGIN@';
 const KEY_FILE = '/etc/hermes/token.key';
 const TTL = { p: 86400, i: 3600 };
+// Expiries land on multiples of STEP, so for that long every view gets the same link and
+// the browser can ask "changed?" (304) instead of downloading the artifact again. Rounded
+// down, never up: a link lives between TTL - STEP and TTL, so STEP must stay below TTL.
+const STEP = { p: 21600, i: 900 };
 const RAW_KINDS = { html: 1, site: 1 };
 
 function key() {
@@ -135,7 +139,8 @@ function frame(r) {
     // between, a non-tailnet viewer must not walk away with a private token.
     if (scope === 'i' && r.variables.internal !== '1') { return r.return(404); }
     // A public token never outlives the link's own expiry.
-    const exp = String(Math.min(now() + TTL[scope], scope === 'p' ? pu : Infinity));
+    const step = STEP[scope], latest = now() + TTL[scope];
+    const exp = String(Math.min(latest - latest % step, scope === 'p' ? pu : Infinity));
     const who = r.variables.signed_in === '1' ? 'o' : r.variables.internal === '1' ? 't' : 'p';
     let sig;
     try { sig = sign(exp, scope, id); } catch (e) { r.error(`hermes frame: ${e.message}`); return r.return(500); }
