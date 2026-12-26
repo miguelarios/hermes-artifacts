@@ -29,6 +29,8 @@ printf '# Smoke\n\nhello\n' >"$dir/doc.md"
 id=$(artifact new "$dir/doc.md" --title Smoke | awk -F/ '{print $(NF-1)}')
 [ -s "$dir/data/store/$id/hermes-export.pdf" ] || { echo "FAIL no PDF export"; exit 1; }
 echo "ok   PDF export"
+sleep 1 # the browser's helpers may still be on their way out
+expect "nothing left of the PDF browser" "$(dc exec -T api sh -c 'grep -ls "^Name:.*chrom" /proc/[0-9]*/status | wc -l')" 0
 visitor=(-H 'X-Forwarded-For: 203.0.113.9')
 expect "private for visitors" "$(code "${visitor[@]}" "http://127.0.0.1:18090/a/$id/")" 404
 expect "open for internal" "$(code -H 'X-Forwarded-For: 100.64.0.7' "http://127.0.0.1:18090/a/$id/")" 200

@@ -1,4 +1,6 @@
+import os
 import re
+import time
 from urllib.parse import unquote
 
 import pytest
@@ -162,3 +164,21 @@ def test_a_missing_pandoc_is_an_error_not_an_empty_page(src, tmp_path, monkeypat
     monkeypatch.setenv("PATH", "")
     with pytest.raises(viewer.RenderError):
         render(src / "a.md", tmp_path)
+
+
+def test_a_hung_tool_takes_its_children_with_it(tmp_path, monkeypatch):
+    """The browser command is a shell script, so the browser itself is a grandchild."""
+    monkeypatch.setattr(viewer, "TOOL_TIMEOUT", 1)
+    pid = tmp_path / "pid"
+    r = viewer.run(["sh", "-c", f"sleep 60 & echo $! > {pid}; wait"])
+    assert r.returncode == 124
+    for _ in range(50):
+        try:  # gone, or dead and waiting for init to collect it
+            os.kill(int(pid.read_text()), 0)
+            state = open(f"/proc/{pid.read_text().strip()}/stat").read().rsplit(")", 1)[1].split()[0]
+        except (ProcessLookupError, FileNotFoundError):
+            return
+        if state == "Z":
+            return
+        time.sleep(0.1)
+    raise AssertionError("the tool's child is still running")

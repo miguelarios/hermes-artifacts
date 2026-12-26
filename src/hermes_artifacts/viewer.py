@@ -29,6 +29,7 @@ import mimetypes
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -109,12 +110,31 @@ def human(n):
         n /= 1024
 
 
-def run(cmd, **kw):
+def run(cmd, input=None, cwd=None):
     """Run a tool. A missing or hung tool is a failed result, not an exception, so
     optional extras (posters, thumbnails, Word export) can never stop a page."""
+    env = os.environ | {"MAGICK_CONFIGURE_PATH": str(resources.files(__package__) / "magick")}
+    pipe = subprocess.PIPE
     try:
-        env = os.environ | {"MAGICK_CONFIGURE_PATH": str(resources.files(__package__) / "magick")}
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=TOOL_TIMEOUT, env=env, **kw)
+        # A group of its own, so a hung tool goes together with whatever it started: the
+        # browser command is a shell script, and killing only that leaves the browser running.
+        with subprocess.Popen(
+            cmd,
+            stdin=None if input is None else pipe,
+            stdout=pipe,
+            stderr=pipe,
+            text=True,
+            env=env,
+            cwd=cwd,
+            start_new_session=True,
+        ) as p:
+            try:
+                out, err = p.communicate(input, timeout=TOOL_TIMEOUT)
+            except BaseException:
+                if p.returncode is None:
+                    os.killpg(p.pid, signal.SIGKILL)
+                raise
+        return subprocess.CompletedProcess(cmd, p.returncode, out, err)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(cmd, 124, "", f"{cmd[0]} timed out")
     except OSError as e:
