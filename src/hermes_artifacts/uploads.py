@@ -16,13 +16,14 @@ class Ticket:
     """What was agreed when the link was made. The upload can only add the files."""
 
     agent: str
+    key: str  # the token it was asked for with; a new token ends the link
     title: str | None
     note: str | None
     artifact_id: str | None  # None publishes something new
     main: str | None
     folder: bool
     expires: float
-    busy: bool = False
+    busy: bool = False  # an upload is under way
     result: dict | None = None  # once done, a retry gets the same answer
 
 

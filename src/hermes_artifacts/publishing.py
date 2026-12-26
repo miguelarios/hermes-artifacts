@@ -31,6 +31,7 @@ KINDS = {
 
 # Text can't be one of these, whatever the file is called.
 NOT_TEXT = (viewer.IMAGE - {".svg"}) | viewer.IMAGE_CONVERT | viewer.VIDEO | viewer.AUDIO | {".pdf"}
+NOT_TEXT |= {".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".epub", ".zip", ".gz", ".7z"}
 DOWNLOAD_TTL = 15 * 60
 MAX_DOWNLOADS = 100
 
@@ -185,28 +186,41 @@ class Publisher:
     def update_text(
         self, artifact_id: str, content: str, kind: str | None, title=None, note=None, filename=None
     ) -> dict:
-        """Without a kind or a file name, the artifact stays what it is."""
-        if kind is None and filename is None and self.source(artifact_id) is not None:
-            filename = Path(self.lib.get(artifact_id).get("source") or "").name or None
+        """Without a kind or a file name, the artifact stays what it is. Pictures the
+        new text still shows are kept."""
+        if kind is None and filename is None:
+            if self.source(artifact_id) is None:
+                raise BadRequest(
+                    "this artifact isn't text, so new text would replace its files. To send new files, use "
+                    "request_upload with this id. To really turn it into text, set kind"
+                )
+            filename = viewer.safe_name(Path(self.lib.get(artifact_id).get("source") or "document.md").name)
         with tempfile.TemporaryDirectory() as d:
             f = self._text_file(d, content, kind or "markdown", filename)
-            return self.update_file(artifact_id, f, title, note)
+            self.lib.update(artifact_id, f, clean_title(title) if title else None, clean_note(note), True)
+            return self.view(artifact_id)
 
-    def downloads(self, artifact_id: str) -> list[dict]:
+    def downloads(self, artifact_id: str) -> dict:
         """Links to an artifact's files that stop working after a few minutes."""
         m, d = self.lib.get(artifact_id), self.lib.path(artifact_id)
         files = [(x["name"], x["file"]) for x in m.get("exports") or []]
-        if m["kind"] in ("gallery", "site"):
+        if m["kind"] in ("gallery", "site", "markdown"):
             inside = sorted(p.relative_to(d) for p in d.rglob("*") if p.is_file())
             keep = viewer.RESERVED - ({"index.html"} if m["kind"] == "site" else set())
             inside = [p for p in inside if p.parts[0] not in keep and not p.name.startswith(".")]
-            files += [(p.as_posix(), p.as_posix()) for p in inside]
+            listed = {f for _, f in files}
+            files += [(p.as_posix(), p.as_posix()) for p in inside if p.as_posix() not in listed]
         try:
             base = self.lib.signed_url(artifact_id, DOWNLOAD_TTL, self.lib.s.content_origin)
         except (OSError, ValueError) as e:  # the details are still worth returning
             log.warning("no download links: %s", e)
-            return []
-        return [{"name": n, "url": f"{base}{quote(f)}?dl=1"} for n, f in files[:MAX_DOWNLOADS]]
+            return {"downloads": []}
+        links = [
+            {"name": n, "url": f"{base}{quote(f)}?dl=1&name={quote(PurePosixPath(n).name, safe='')}"}
+            for n, f in files[:MAX_DOWNLOADS]
+        ]
+        left = len(files) - len(links)
+        return {"downloads": links} | ({"downloads_left_out": left} if left else {})
 
     def set_visibility(self, artifact_id: str, public: bool, expires: str | None = None) -> dict:
         # An empty expires is a mistake (an unset variable, say), never "no expiry".

@@ -19,6 +19,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import BaseModel, Field
 
@@ -60,8 +61,7 @@ class RequireToken:
             return None
         incoming = dict(scope["headers"])
         if m := re.fullmatch(r"/upload/([A-Za-z0-9_-]{43})", scope["path"]):
-            scope["ticket"] = self.tickets.find(m[1])
-            return await self._upload(scope["ticket"], incoming)(scope, receive, send)
+            return await self._upload(self.tickets.find(m[1]), incoming, scope, receive, send)
         scheme, _, token = incoming.get(b"authorization", b"").decode("latin-1").partition(" ")
         agent = None
         if scheme.lower() == "bearer" and token:
@@ -71,22 +71,37 @@ class RequireToken:
             return await JSONResponse({"error": "missing or unknown token"}, 401, headers)(
                 scope, receive, send
             )
-        scope["agent"] = agent
-        log.info("%s %s %r", agent, scope["method"], scope["path"][:200])
+        scope["agent"], scope["agent_key"] = agent, self.tokens.key(agent)
+        path = re.sub(r"(/upload/).+", r"\1...", scope["path"][:200])  # may hold an upload secret
+        log.info("%s %s %r", agent, scope["method"], path)
         if problem := self._too_big(incoming):
             return await JSONResponse({"error": problem}, 413)(scope, receive, send)
         return await self.app(scope, receive, send)
 
-    def _upload(self, ticket: Ticket | None, headers: dict):
-        """What answers an upload link. The link is a secret, so it is never logged."""
-        if not ticket or ticket.agent not in self.tokens.names():
-            return JSONResponse({"error": "this upload link is unknown or expired; ask for a new one"}, 404)
+    async def _upload(self, ticket: Ticket | None, headers: dict, scope, receive, send):
+        """Answer an upload link. The link is a secret, so it is never logged."""
+
+        async def say(status: int, body: dict):
+            await JSONResponse(body, status)(scope, receive, send)
+
+        if not ticket or self.tokens.key(ticket.agent) != ticket.key:
+            return await say(404, {"error": "this upload link is unknown or expired; ask for a new one"})
         log.info("%s upload link", ticket.agent)
         if ticket.result:
-            return JSONResponse(ticket.result)
+            return await say(200, ticket.result | {"already_used": True})
+        if ticket.busy:
+            return await say(
+                409, {"error": "this link is in use; if that upload was cut off, ask for a new one"}
+            )
         if problem := self._too_big(headers):
-            return JSONResponse({"error": problem}, 413)
-        return self.app
+            return await say(413, {"error": problem})
+        # One upload at a time, decided before its body is read. A slow one that started
+        # in time still counts.
+        ticket.busy, scope["ticket"] = True, ticket
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            ticket.busy = False
 
 
 class Busy(RuntimeError):
@@ -121,10 +136,13 @@ def _mcp(pub: Publisher, builds: Builds, tickets: Tickets) -> MCPServer:
     async def call(fn: Callable, *args, run: Callable = run_in_threadpool) -> Any:
         try:
             return await run(fn, *args)
-        except NotFound:
-            raise ValueError("no artifact with that id") from None
-        except Busy as e:
-            raise ValueError(str(e)) from None
+        except NotFound:  # only a ToolError's message reaches the agent
+            raise ToolError("no artifact with that id") from None
+        except (BadRequest, Busy) as e:
+            raise ToolError(str(e)) from None
+        except RenderError as e:
+            log.error("render failed: %s", e)
+            raise ToolError("the page could not be rendered") from None
 
     def tool(read_only=False, destructive=False, idempotent=True):
         hints = {"readOnlyHint": read_only, "destructiveHint": destructive}
@@ -161,19 +179,25 @@ def _mcp(pub: Publisher, builds: Builds, tickets: Tickets) -> MCPServer:
         index.html is a small website. Give files inside folders their relative path,
         because Markdown finds its pictures that way. Only send files the user meant to
         publish; replacing the files of a public artifact is public at once. If an upload
-        fails, the same link can be tried again."""
+        fails, the same link can be tried again. An answer with already_used means the
+        link had worked before and these files were not taken."""
         if id is None and title is None:
-            raise ValueError("title is required for a new artifact")
+            raise ToolError("title is required for a new artifact")
         if id is not None:
             await call(pub.view, id)
-        secret, ticket = tickets.issue(
-            agent=ctx.request_context.request.scope["agent"],
-            title=None if title is None else clean_title(title),
-            note=clean_note(note),
-            artifact_id=id,
-            main=None if main is None else str(safe_path(main)),
-            folder=folder,
-        )
+        scope = ctx.request_context.request.scope
+        try:
+            secret, ticket = tickets.issue(
+                agent=scope["agent"],
+                key=scope["agent_key"],
+                title=None if title is None else clean_title(title),
+                note=clean_note(note),
+                artifact_id=id,
+                main=None if main is None else str(safe_path(main)),
+                folder=folder,
+            )
+        except BadRequest as e:
+            raise ToolError(str(e)) from None
         url = f"{pub.lib.s.api_origin}/upload/{secret}"
         return {
             "url": url,
@@ -193,8 +217,8 @@ def _mcp(pub: Publisher, builds: Builds, tickets: Tickets) -> MCPServer:
         filename: FileName = None,
     ) -> dict[str, Any]:
         """Publish a new version of an artifact at the same link. Its visibility does
-        not change, so an update to a public artifact is public at once. To only change
-        the title or note, use rename."""
+        not change, so an update to a public artifact is public at once. Pictures the
+        text still shows are kept. To only change the title or note, use rename."""
         return await call(pub.update_text, id, content, kind, title, note, filename, run=builds.run)
 
     @tool()
@@ -224,8 +248,8 @@ def _mcp(pub: Publisher, builds: Builds, tickets: Tickets) -> MCPServer:
         """One artifact's details, the text it was made from when it is text, and links
         to download its files. Those links work for 15 minutes for anyone who has them,
         so don't share them; share the artifact's own url."""
-        more = {"content": await call(pub.source, id), "downloads": await call(pub.downloads, id)}
-        return await call(pub.view, id) | more
+        details, content = await call(pub.view, id), await call(pub.source, id)
+        return details | {"content": content} | await call(pub.downloads, id)
 
     @tool(destructive=True)
     async def delete(id: ArtifactId) -> dict[str, Any]:
@@ -339,24 +363,16 @@ def create_app(settings: Settings | None = None) -> RequireToken:
 
     @api.post("/upload/{secret}")
     async def upload(request: Request, files: list[UploadFile]):
-        # RequireToken checked the link before the body, so a slow upload that started in
-        # time still counts. Another one may have finished meanwhile.
-        t: Ticket = request.scope["ticket"]
-        if t.result:
-            return t.result
-        if t.busy:
-            raise HTTPException(409, "this upload link is already in use")
-        t.busy = True  # no await since the check
-        try:
-            with tempfile.TemporaryDirectory() as d:
-                src = await receive(files, d, t.main, t.folder)
-                if t.artifact_id:
-                    t.result = await builds.run(pub.update_file, t.artifact_id, src, t.title, t.note)
-                else:
-                    root = Path(d) / "upload" if t.main else None
-                    t.result = await builds.run(pub.publish_file, src, t.title, t.note or "", root)
-        finally:
-            t.busy = False
+        t: Ticket | None = request.scope.get("ticket")  # set by RequireToken
+        if not t:
+            raise HTTPException(404, "not an upload link")
+        with tempfile.TemporaryDirectory() as d:
+            src = await receive(files, d, t.main, t.folder)
+            if t.artifact_id:
+                t.result = await builds.run(pub.update_file, t.artifact_id, src, t.title, t.note)
+            else:
+                root = Path(d) / "upload" if t.main else None
+                t.result = await builds.run(pub.publish_file, src, t.title, t.note or "", root)
         return t.result
 
     @api.get("/api/artifacts/{artifact_id}")

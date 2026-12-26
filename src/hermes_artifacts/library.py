@@ -32,7 +32,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from importlib import resources
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from . import viewer
 from .config import Settings
@@ -247,8 +247,25 @@ class Library:
         return self._publish(meta, src)
 
     @_one_at_a_time
-    def update(self, artifact_id: str, src: Path, title: str | None = None, note: str | None = None) -> dict:
+    def update(
+        self,
+        artifact_id: str,
+        src: Path,
+        title: str | None = None,
+        note: str | None = None,
+        keep_pictures: bool = False,
+    ) -> dict:
+        """keep_pictures puts the stored pictures a document still shows next to src."""
         meta = self.get(artifact_id)
+        if keep_pictures:
+            live = self.path(artifact_id).resolve()
+            for ref in viewer.image_refs(src.read_text(encoding="utf-8", errors="replace")):
+                p = (live / unquote(ref)).resolve()
+                if live in p.parents and p.is_file() and p.relative_to(live).parts[0] not in viewer.RESERVED:
+                    out = src.parent / p.relative_to(live)
+                    if not out.exists():
+                        out.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(p, out)
         meta["version"] = meta.get("version", 1) + 1
         meta |= {"title": _clean(title or meta["title"]), "source": _clean(src.name), "updated": now_iso()}
         if note is not None:
@@ -282,6 +299,11 @@ class Library:
         name = Path(meta.get("source", "")).name
         d = self.path(meta["id"])
         stored = viewer.safe_name(name) if name else ""
+        if meta["kind"] == "gallery":
+            with tempfile.TemporaryDirectory() as tmp:
+                stage = Path(tmp) / "src"
+                shutil.copytree(d, stage, ignore=viewer.unwanted(d, viewer.RESERVED))
+                return self._publish(meta, stage)
         if meta["kind"] in RAW_KINDS or not stored or not (d / stored).is_file():
             return None
         # Staged with the artifact's other files, so images a document refers to survive.
