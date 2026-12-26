@@ -43,9 +43,14 @@ incoming requests. The container port must not be reachable around the proxy.
 ## Publish
 
 **MCP:** point the client at `http://127.0.0.1:8092/mcp` with the header `Authorization: Bearer <token>`.
-Tools: `publish`, `update`, `set_visibility`, `search`, `get`, `delete`.
+Tools: `publish`, `update`, `rename`, `request_upload`, `set_visibility`, `search`, `get`, `delete`.
 
-**Command line:** needs only Python. Images, PDFs and folders go this way.
+Text goes straight in `publish`. For photos, PDFs, video, folders or a document with pictures,
+`request_upload` returns a link that works once and for 15 minutes, and the agent sends the files
+there with one `curl`. The files never pass through the model. If your agents run on other machines,
+set `API_ORIGIN` to the address they use, over HTTPS and on a private network.
+
+**Command line:** needs only Python, and takes any file or folder.
 
 ```bash
 export ARTIFACTS_TOKEN=...

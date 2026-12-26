@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0
+
+- Agents can publish any file over MCP: `request_upload` returns a one-time link to send photos, PDFs,
+  video, audio, folders, or a document with its pictures to
+- `publish` and `update` take a `filename`, so code is shown in its own language
+- `update` keeps what an artifact is when no kind is given. It used to turn everything into Markdown
+- New `rename` tool, and `get` returns short-lived links to download an artifact's files
+- New setting `API_ORIGIN`: where agents reach the API
+
 ## 0.1.1
 
 - Fixed: PDF exports left browser processes behind, which stopped Markdown publishing after about 200 documents

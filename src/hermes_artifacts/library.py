@@ -481,7 +481,7 @@ class Library:
         log.warning("PDF export skipped: %s", r.stderr.strip()[-300:] or "no output")
         return False
 
-    def signed_url(self, artifact_id: str, ttl: int = 300) -> str:
+    def signed_url(self, artifact_id: str, ttl: int = 300, origin: str | None = None) -> str:
         """A short-lived private link on the content server. Same token as hermes.js."""
         self.path(artifact_id)
         key = self.s.token_key.read_text(encoding="utf-8").strip()
@@ -490,7 +490,7 @@ class Library:
         exp = str(int(time.time()) + ttl)
         mac = hmac.new(key.encode(), f"v1.{exp}.i.{artifact_id}".encode(), hashlib.sha256).digest()
         sig = base64.urlsafe_b64encode(mac).decode().rstrip("=")
-        return f"{self.s.print_origin}/t/{exp}/i/{sig}/{artifact_id}/"
+        return f"{origin or self.s.print_origin}/t/{exp}/i/{sig}/{artifact_id}/"
 
     # ------------------------------------------------------------------ index
 
