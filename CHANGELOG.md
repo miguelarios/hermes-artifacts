@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.1
+
+- Fixed: PDF exports left browser processes behind, which stopped Markdown publishing after about 200 documents
+- Fixed: reopening an artifact downloaded everything again, even when nothing had changed
+
 ## 0.1.0
 
 First release.
