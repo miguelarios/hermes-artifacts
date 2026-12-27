@@ -12,16 +12,22 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR cancels its older run. Every other run is on its own.
+concurrency:
+  group: images-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       TAG: ci
       WEB: ghcr.io/miguelarios/hermes-artifacts-web
       API: ghcr.io/miguelarios/hermes-artifacts-api
       VERSION: ${{ inputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: |
           labels=(--label "org.opencontainers.image.version=${VERSION:-dev}"
                   --label "org.opencontainers.image.revision=$GITHUB_SHA"
@@ -33,7 +39,7 @@ jobs:
       - name: Save images
         if: inputs.version
         run: docker save "$WEB:ci" "$API:ci" | gzip > images.tgz
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: inputs.version
         with: { name: images, path: images.tgz, retention-days: 1 }
 
@@ -41,6 +47,7 @@ jobs:
     if: inputs.version
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write
@@ -50,7 +57,7 @@ jobs:
       VERSION: ${{ inputs.version }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
         with: { name: images }
       - run: |
           docker load < images.tgz

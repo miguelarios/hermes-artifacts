@@ -10,9 +10,15 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR cancels its older run. Every other run is on its own.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       matrix:
         # The declared floor (pyproject.toml requires-python) and the version we ship on.
@@ -20,7 +26,7 @@ jobs:
     env:
       UV_PYTHON: ${{ matrix.python-version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Install the render tools
         run: |
           sudo apt-get update -q
